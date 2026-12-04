@@ -313,12 +313,14 @@ class WebApi:
 
         显式 path（浏览器内置模式上传落盘后）直接采用；否则按对话框模式弹窗。
         """
+        source_carryover = which in ("treasury_carryover", "accounting_carryover")
         if not path:
             mode = self._picker_mode()
             if mode == "系统原生" and self._window is not None:
                 try:
+                    suffixes = "*.xls;*.xlsx;*.xlsm" if source_carryover else "*.xlsx;*.xlsm"
                     paths = _sta_open_dialog(
-                        ("Excel 工作簿 (*.xlsx;*.xlsm)",), allow_multiple=False)
+                        (f"Excel 工作簿 ({suffixes})",), allow_multiple=False)
                     if isinstance(paths, (list, tuple)):
                         paths = paths[0] if paths else ""
                     path = str(paths) if paths else ""
@@ -328,14 +330,123 @@ class WebApi:
                         f"原生文件对话框不可用（{e}）。"
                         "可在设置页把「文件对话框」切换为「浏览器内置」") from e
             elif mode == "Tk 对话框" or self._window is None:
-                path = _tk_open_xlsx("选择文件")
+                if source_carryover:
+                    paths = _tk_open_data(multi=False)
+                    path = paths[0] if paths else ""
+                else:
+                    path = _tk_open_xlsx("选择文件")
             else:
                 return self.state   # 浏览器内置：前端应先走 upload_files
             if not path:
                 return self.state
         self.state["dp"][which] = str(path)
+        if which in ("treasury_carryover", "accounting_carryover", "accounting_profit",
+                     "treasury_carryover_ts", "accounting_carryover_ts"):
+            self._save_last_paths()
         self._log(f"数据处理：已选择{ {'source': '源文件', 'config': '规则配置', 'template': '国库模板', 'target': '目标文件'}.get(which, which)}：{path}")
         return self.state
+
+    @staticmethod
+    def _trim_legacy_accounting_relationships(book) -> bool:
+        name = "会计结转加总"
+        if name not in book.sheetnames:
+            return False
+        sheet = book[name]
+        if sheet["F1"].value != "历史非零核对月数":
+            return False
+        from .timeseries import _code_text, _TREASURY_CARRYOVER_PAIRS
+
+        affected = set(_TREASURY_CARRYOVER_PAIRS) | set(_TREASURY_CARRYOVER_PAIRS.values()) | {"11623"}
+        mapping_name = "会计损益映射"
+        if mapping_name in book.sheetnames:
+            for cells in book[mapping_name].iter_rows(min_row=2, min_col=2, max_col=2):
+                code = _code_text(cells[0].value)
+                if code:
+                    affected.add(code)
+        edges = {row: (_code_text(sheet.cell(row, 1).value), _code_text(sheet.cell(row, 2).value))
+                 for row in range(2, sheet.max_row + 1)}
+        parents = set()
+        while True:
+            new_parents = {parent for parent, child in edges.values() if parent and child in affected} - parents
+            if not new_parents:
+                break
+            parents.update(new_parents)
+            affected.update(new_parents)
+        for row in reversed(edges):
+            parent, _ = edges[row]
+            if parent and parent not in parents:
+                sheet.delete_rows(row)
+        sheet.delete_cols(6)
+        if sheet.auto_filter.ref:
+            sheet.auto_filter.ref = sheet.dimensions
+        return True
+
+    @_excel_io_operation
+    def accounting_carryover_config(self) -> str:
+        """在配置簿中创建空白映射页，已有配置直接打开。"""
+        import os
+        from tempfile import TemporaryDirectory
+        from openpyxl import load_workbook
+
+        path = self._config_xlsx
+        book = load_workbook(path)
+        try:
+            changed = self._trim_legacy_accounting_relationships(book)
+            if "会计损益映射" not in book.sheetnames:
+                ws = book.create_sheet("会计损益映射")
+                ws.append(["损益指标名称", "目标指标代码"])
+                changed = True
+            else:
+                ws = book["会计损益映射"]
+            if ws["C1"].value in (None, "空白按零") and (
+                    ws["D1"].value == "取数列" or ws["F1"].value in
+                    ("本年利润取数列", "本年利润取数单元格")):
+                ws.delete_cols(3)
+                ws.column_dimensions["C"].hidden = False
+                changed = True
+            if ws["C1"].value is None:
+                ws["C1"] = "取数列"
+                changed = True
+            if ws["E1"].value in (None, "本年利润取数列"):
+                old = str(ws["E2"].value or "B").upper()
+                column = {"2": "B"}.get(old, old)
+                ws["E1"] = "本年利润取数单元格"
+                ws["E2"] = column + "120" if column.isalpha() else "B120"
+                changed = True
+            if changed:
+                if path.with_name("~$" + path.name).exists():
+                    raise PermissionError(path)
+                with TemporaryDirectory(prefix=".mapping-", dir=path.parent) as directory:
+                    staged = Path(directory) / path.name
+                    book.save(staged)
+                    os.replace(staged, path)
+        except PermissionError as exc:
+            raise RuntimeError("请先关闭 Excel/WPS 中的 config.xlsx") from exc
+        finally:
+            book.close()
+        return str(path)
+
+    @_excel_io_operation
+    def carryover_run(self, year: int, region: str, confirmation: str = "",
+                      profit_choice: str = "") -> Dict[str, Any]:
+        from .timeseries import carryover_to_timeseries
+
+        mode = self.state.get("dp_mode")
+        if mode not in ("国库结转还原", "会计结转还原"):
+            raise RuntimeError("请先切换到国库或会计结转还原")
+        accounting = mode == "会计结转还原"
+        key = "accounting_carryover" if accounting else "treasury_carryover"
+        source = self.state["dp"].get(key)
+        target = self.state["dp"].get(key + "_ts")
+        profit = self.state["dp"].get("accounting_profit") if accounting else None
+        if not source or not target or (accounting and not profit):
+            raise ValueError("请先选择源表、时序表，以及会计所需的损益表")
+        report = carryover_to_timeseries(Path(source), Path(target), int(year), region.strip(),
+                                         self._config_xlsx, Path(profit) if profit else None,
+                                         confirmation, str(profit_choice).strip())
+        if report.get("written"):
+            self._log(f"{mode}：已写入 {region} 的 {report['closing']}、{report['opening']}")
+        return report
 
     @_excel_io_operation
     def dp_run(self) -> Dict[str, Any]:
@@ -1552,8 +1663,8 @@ class WebApi:
     # 文件对话框模式（设置页可选；参考 open-data-audit 的三模式 + 自动档）
     PICKER_MODES = ("自动", "系统原生", "Tk 对话框", "浏览器内置")
 
-    # ---- 数据处理：三模式 + 路径记忆 ----------------------------------
-    DP_MODES = ("宽表汇总", "国库数据校验归集", "会计数据补录校验")
+    # ---- 数据处理模式和路径记忆 ----------------------------------
+    DP_MODES = ("宽表汇总", "国库数据校验归集", "会计数据补录校验", "国库结转还原", "会计结转还原")
     _LAST_PATHS = None   # config/last_paths.json 的内容缓存
 
     def set_dp_mode(self, mode: str) -> Dict[str, Any]:
@@ -1583,6 +1694,14 @@ class WebApi:
             "timeseries_write_mode": self.state["timeseries_write_mode"],
             "dp_mode": self.state.get("dp_mode"),
             "宽表汇总": {"source": self.state["dp"].get("source", "")},
+            "国库结转还原": {
+                key: self.state["dp"].get(key, "")
+                for key in ("treasury_carryover", "treasury_carryover_ts")
+            },
+            "会计结转还原": {
+                key: self.state["dp"].get(key, "")
+                for key in ("accounting_carryover", "accounting_carryover_ts", "accounting_profit")
+            },
             "国库数据校验归集": dict(self.state.get("ts") or {}),
             "会计数据补录校验": dict(self.state.get("ac") or {}),
             "工具": dict(self.state.get("tool") or {}),
@@ -1611,6 +1730,17 @@ class WebApi:
 
         def alive(v: Any) -> bool:
             return isinstance(v, str) and os.path.isfile(v)
+
+        carryover = data.get("国库结转还原") or {}
+        if isinstance(carryover, str):
+            carryover = {"treasury_carryover": carryover}
+        for key in ("treasury_carryover", "treasury_carryover_ts"):
+            if alive(carryover.get(key)):
+                self.state["dp"][key] = carryover[key]
+        accounting = data.get("会计结转还原") or {}
+        for key in ("accounting_carryover", "accounting_carryover_ts", "accounting_profit"):
+            if alive(accounting.get(key)):
+                self.state["dp"][key] = accounting[key]
 
         ts = data.get("国库数据校验归集") or {}
         if alive(ts.get("timeseries")):
@@ -1682,11 +1812,13 @@ class WebApi:
 
     def dp_pick_file(self, kind: str) -> Dict[str, Any]:
         """国库/会计模式：选择 时序表(timeseries)/费用余额表(fee)/源文件(sources，多选)。"""
-        if kind not in ("timeseries", "fee", "sources"):
+        if kind not in ("timeseries", "fee", "sources", "accounting_profit"):
             raise RuntimeError(f"未知文件类别：{kind}")
         mode = self.state.get("dp_mode")
-        if mode not in ("国库数据校验归集", "会计数据补录校验"):
-            raise RuntimeError("请先在数据处理页把「处理类型」切到国库或会计")
+        available = (("会计结转还原",) if kind == "accounting_profit"
+                     else ("国库数据校验归集", "会计数据补录校验"))
+        if mode not in available:
+            raise RuntimeError("当前处理类型不支持选择该文件")
         multi = kind == "sources"
         flt = ("数据文件 (*.xls;*.xlsx;*.xlsm)",)
         paths: List[str] = []
@@ -1708,6 +1840,8 @@ class WebApi:
             return self.state
         if not paths:
             return self.state
+        if kind == "accounting_profit":
+            return self.dp_pick(kind, paths[0])
         target = self.state["ts" if mode == "国库数据校验归集" else "ac"]
         if kind == "sources":
             for x in paths:

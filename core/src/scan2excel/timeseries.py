@@ -19,6 +19,9 @@ from tempfile import TemporaryDirectory
 from xml.sax.saxutils import escape
 from zipfile import ZipFile
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from graphlib import CycleError, TopologicalSorter
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -171,7 +174,87 @@ def _header_period(value: Any) -> str:
         raw = f"{value:.2f}"
     else:
         raw = str(value).strip()
+    if re.fullmatch(r"\d{4}[-./]01[-./]01", raw):
+        return f"{raw[:4]}.01.01"
     return normalize_period(raw)
+
+
+def _period_label(period: str) -> str:
+    return period + ".31" if re.fullmatch(r"\d{4}\.01", period) else period
+
+
+def _period_columns_in_order(headers: Sequence[Any]) -> Dict[int, int]:
+    """返回需要移动的日期列（原列 → 目标列），非日期列留在原位。"""
+    dated = []
+    for col, value in enumerate(headers, 1):
+        if col < 4:
+            continue
+        period = _header_period(value)
+        if re.fullmatch(r"\d{4}\.(?:0[1-9]|1[0-2])(?:\.01)?", period):
+            dated.append((period if period.endswith(".01.01") else period + ".31", col))
+    return {src: dest for (_, src), (_, dest) in zip(sorted(dated), dated) if src != dest}
+
+
+def _check_period_sort_safe(book: FastWorkbook, sheet: FastWorksheet) -> None:
+    names = any(item.name != "_xlnm._FilterDatabase" for item in book.defined_names)
+    if (names or sheet.merged_cells.ranges or sheet.conditional_formats
+            or any(ws.formula_cells for ws in book.worksheets)):
+        raise ValueError(f"{sheet.title} 需要重排时序列，但工作簿存在公式、命名区域、合并单元格"
+                         "或条件格式。请先在 Excel 中调整列顺序，再运行写入。")
+
+
+def _sort_fast_period_columns(book: FastWorkbook) -> None:
+    for sheet in book.worksheets:
+        if not sheet.hide_zero_values or not sheet.rows:
+            continue
+        moves = _period_columns_in_order(sheet.rows[0])
+        if not moves:
+            continue
+        _check_period_sort_safe(book, sheet)
+        width = max(moves)
+        for row in sheet.rows:
+            old = row[:]
+            if len(row) < width:
+                row.extend([None] * (width - len(row)))
+            for src, dest in moves.items():
+                row[dest - 1] = old[src - 1] if src <= len(old) else None
+
+
+def _sort_openpyxl_period_columns(book: FastWorkbook, sheet, source: FastWorksheet) -> None:
+    from openpyxl.utils.cell import get_column_letter, column_index_from_string
+
+    moves = _period_columns_in_order([cell.value for cell in sheet[1]])
+    if not moves:
+        return
+    _check_period_sort_safe(book, source)
+    if (sheet.tables or sheet.data_validations.dataValidation or sheet._charts or sheet._images
+            or sheet.auto_filter.filterColumn or sheet.auto_filter.sortState):
+        raise ValueError(f"{sheet.title} 含引用列的表格、验证、图形或筛选，请先在 Excel 中重排时序列")
+    for key, dimension in sheet.column_dimensions.items():
+        first = dimension.min or column_index_from_string(key)
+        last = dimension.max or first
+        if first != last and any(first <= col <= last for col in moves):
+            raise ValueError(f"{sheet.title} 的时序列含分组列样式，请先在 Excel 中重排列")
+    # 同时移动原单元格对象，保留样式、批注及单元格类型。
+    cells = {key: cell for key, cell in sheet._cells.items() if key[1] in moves}
+    for key in cells:
+        del sheet._cells[key]
+    for (row, col), cell in cells.items():
+        cell.column = moves[col]
+        if cell.hyperlink:
+            cell.hyperlink.ref = cell.coordinate
+        sheet._cells[row, cell.column] = cell
+
+    dimensions = {}
+    for col in moves:
+        letter = get_column_letter(col)
+        if letter in sheet.column_dimensions:
+            dimensions[col] = sheet.column_dimensions.pop(letter)
+    for col, dimension in dimensions.items():
+        dest = moves[col]
+        dimension.index = get_column_letter(dest)
+        dimension.min = dimension.max = dest
+        sheet.column_dimensions[dimension.index] = dimension
 
 
 def parse_file_name(name: str, regions: List[Dict[str, Any]]) -> Dict[str, str]:
@@ -217,6 +300,524 @@ def read_source_table(path: Path, value_col_name: str) -> List[Dict[str, Any]]:
                      "prev_raw": cell(row, 4)})
     wb.close()
     return rows
+
+
+_TREASURY_CARRYOVER_PAIRS = {
+    "11348": "11345", "11349": "11346", "11604": "11601", "11605": "11602",
+}
+_ACCOUNTING_PROFIT_CODE = "11623"
+_CARRYOVER_HEADER = "12月31日还原余额"
+
+
+def _carryover_amount(value: Any, address: str) -> Decimal:
+    try:
+        amount = Decimal(str(value).strip().replace(",", ""))
+    except InvalidOperation:
+        raise ValueError(f"{address} 的余额为空或不是数值，请检查导出的余额列") from None
+    if not amount.is_finite():
+        raise ValueError(f"{address} 的余额不是有限数值")
+    return amount
+
+
+def restore_treasury_carryover(path: Path) -> Dict[str, Any]:
+    return _restore_carryover(path, {})
+
+
+def _accounting_relationships(config: FastWorkbook):
+    groups = {}
+    subsets = []
+    if "会计结转加总" not in config.sheetnames:
+        return groups, subsets
+    table = config["会计结转加总"]
+    has_relation = _cell_text(table.cell(1, 6).value) == "关系"
+    subset_pairs = set()
+    for row, (raw_parent, raw_child, raw_sign, _, _, relation) in enumerate(
+            table.iter_rows(min_row=2, max_col=6, values_only=True), 2):
+        parent, child = _code_text(raw_parent), _code_text(raw_child)
+        if not parent and not child and raw_sign in (None, ""):
+            continue
+        if not parent or not child or parent == child:
+            raise ValueError(f"会计结转加总第 {row} 行的父子代码无效")
+        relation = _cell_text(relation) if has_relation else ""
+        if relation == "其中":
+            if (parent, child) in subset_pairs:
+                raise ValueError(f"会计结转加总第 {row} 行重复配置 {parent} → {child}")
+            subset_pairs.add((parent, child))
+            subsets.append((parent, child))
+            continue
+        if relation not in ("", "等于"):
+            raise ValueError(f"会计结转加总第 {row} 行的关系须为「等于」或「其中」")
+        sign = _carryover_amount(raw_sign, f"会计结转加总 C{row}")
+        if sign not in (-1, 1):
+            raise ValueError(f"会计结转加总第 {row} 行的系数须为 1 或 -1")
+        children = groups.setdefault(parent, {})
+        if child in children:
+            raise ValueError(f"会计结转加总第 {row} 行重复配置 {parent} → {child}")
+        children[child] = sign
+    if any(child in groups.get(parent, {}) for parent, child in subsets):
+        raise ValueError("「其中」指标不能同时参与同一母项的加总")
+    return groups, subsets
+
+
+def _within_cent(difference: Decimal) -> bool:
+    return abs(difference).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) == 0
+
+
+def _profit_value_column(raw: Any, label: str) -> int:
+    from openpyxl.utils.cell import column_index_from_string
+
+    value = _code_text(raw).upper()
+    if not value:
+        return 2
+    try:
+        col = int(value) if value.isdecimal() else column_index_from_string(value)
+    except ValueError:
+        col = 0
+    if not 2 <= col <= 16384:
+        raise ValueError(f"{label}须为 B 至 XFD 的列字母或列号")
+    return col
+
+
+def restore_accounting_carryover(path: Path, profit_path: Path,
+                                config_path: Path, *, preview: bool = False,
+                                closing_profit: Decimal = Decimal(0)) -> Dict[str, Any]:
+    if path.resolve() == profit_path.resolve():
+        raise ValueError("会计指标表和损益表请选择不同文件")
+    config = read_workbook(config_path)
+    try:
+        if "会计损益映射" not in config.sheetnames:
+            raise ValueError("请在 config.xlsx 增加「会计损益映射」表，A 列填损益指标名称，B 列填目标指标代码")
+        mapping = {}
+        amount_columns = {}
+        mapping_sheet = config["会计损益映射"]
+        amount_column = 3 if _cell_text(mapping_sheet.cell(1, 3).value) == "取数列" else 4
+        profit_column = amount_column + 2
+        profit_cell = (_cell_text(mapping_sheet.cell(2, profit_column).value).upper().replace("$", "")
+                       if _cell_text(mapping_sheet.cell(1, profit_column).value) == "本年利润取数单元格" else "")
+        codes = (set(_TREASURY_CARRYOVER_PAIRS) | set(_TREASURY_CARRYOVER_PAIRS.values())
+                 | {_ACCOUNTING_PROFIT_CODE})
+        for row, values in enumerate(
+                mapping_sheet.iter_rows(min_row=2, max_col=amount_column, values_only=True), 2):
+            raw_name, raw_code = values[:2]
+            raw_column = values[amount_column - 1]
+            name, code = _cell_text(raw_name), _code_text(raw_code)
+            if not name and not code:
+                continue
+            if not name or not code:
+                raise ValueError(f"会计损益映射第 {row} 行的名称或代码为空")
+            if name in mapping or code in codes:
+                raise ValueError(f"会计损益映射第 {row} 行的名称或目标代码重复：{name} / {code}")
+            mapping[name] = code
+            amount_columns[name] = _profit_value_column(raw_column, f"会计损益映射取数列第 {row} 行")
+            codes.add(code)
+        if not mapping:
+            raise ValueError("请先填写 config.xlsx 的「会计损益映射」表")
+        groups, subsets = _accounting_relationships(config)
+    finally:
+        config.close()
+
+    if not groups:
+        raise ValueError("请先在 config.xlsx 中配置「会计结转加总」")
+    if _ACCOUNTING_PROFIT_CODE in groups:
+        raise ValueError("11623 本年利润的 12 月末余额固定为 0，不能配置为加总母项")
+    overlap = set(mapping.values()) & groups.keys()
+    if overlap:
+        raise ValueError("损益映射应填明细指标，以下指标由配置自动加总：" + "、".join(sorted(overlap)))
+
+    profit = read_workbook(profit_path)
+    try:
+        if not profit.worksheets:
+            raise ValueError("损益表没有工作表")
+        from openpyxl.utils.cell import get_column_letter
+
+        balances = {}
+        sheet = profit.worksheets[0]
+        for row, cells in enumerate(profit.worksheets[0].rows, 1):
+            name = _cell_text(cells[0]) if cells else ""
+            if name not in mapping:
+                continue
+            code = mapping[name]
+            if code in balances:
+                raise ValueError(f"损益表中的指标名称重复：{name}")
+            col = amount_columns[name]
+            raw = cells[col - 1] if col <= len(cells) else None
+            balances[code] = (Decimal(0) if not _cell_text(raw)
+                              else _carryover_amount(raw, f"损益表 {get_column_letter(col)}{row}（{name}）"))
+        missing = [name for name, code in mapping.items() if code not in balances]
+        if missing:
+            raise ValueError("损益表缺少已配置的指标：" + "、".join(missing))
+
+        profit_check = None
+        if profit_cell:
+            address = re.fullmatch(r"([A-Z]{1,3})([1-9]\d{0,6})", profit_cell)
+            if not address or int(address[2]) > 1048576:
+                raise ValueError("本年利润取数单元格须填写 Excel 地址，例如 B120")
+            col = _profit_value_column(address[1], "本年利润取数单元格的列")
+            index = int(address[2])
+            raw = sheet.cell(index, col).value
+            name = _cell_text(sheet.cell(index, 1).value) or "本年利润"
+            try:
+                amount = _carryover_amount(raw, f"损益表 {profit_cell}（{name}）")
+            except ValueError as exc:
+                profit_check = {"status": "invalid", "message": str(exc)}
+            else:
+                profit_check = {"status": "found", "name": name, "cell": profit_cell,
+                                "value": str(amount)}
+    finally:
+        profit.close()
+    balances[_ACCOUNTING_PROFIT_CODE] = closing_profit
+    return _restore_carryover(path, balances, groups, preview=preview, profit_check=profit_check, subsets=subsets)
+
+
+def _restore_carryover(path: Path, balances: Dict[str, Decimal],
+                       groups: Optional[Dict[str, Dict[str, Decimal]]] = None,
+                       *, preview: bool = False, profit_check: Optional[Dict[str, Any]] = None,
+                       subsets: Sequence[Tuple[str, str]] = ()) -> Dict[str, Any]:
+    """计算结转差额，并将已配置的损益余额写入原簿的还原列。"""
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import get_column_letter
+
+    if path.suffix.lower() not in (".xlsx", ".xlsm") or not path.is_file():
+        raise ValueError("请选择存在的 .xlsx 或 .xlsm 指标表")
+    required = set(_TREASURY_CARRYOVER_PAIRS) | set(_TREASURY_CARRYOVER_PAIRS.values()) | set(balances)
+    checked_codes = set(groups or {})
+    for children in (groups or {}).values():
+        checked_codes.update(children)
+    for parent, child in subsets:
+        checked_codes.update((parent, child))
+    cached = load_workbook(path, data_only=True, read_only=True)
+    try:
+        sheet = cached.worksheets[0]
+        row_by_code = {}
+        for row, values in enumerate(sheet.iter_rows(min_row=2, max_col=5, values_only=True), 2):
+            code = _code_text(values[0])
+            if code not in required and code not in checked_codes:
+                continue
+            if code in row_by_code:
+                raise ValueError(f"指标 {code} 重复出现，请核对第 {row_by_code[code][0]}、{row} 行")
+            row_by_code[code] = (row, values)
+        missing = sorted(required - row_by_code.keys())
+        if missing:
+            raise ValueError("缺少指标：" + "、".join(missing))
+        restored = dict(balances)
+        for incoming, outgoing in _TREASURY_CARRYOVER_PAIRS.items():
+            row, values = row_by_code[incoming]
+            current = _carryover_amount(values[3], f"{sheet.title}!D{row}（{incoming}）")
+            previous = _carryover_amount(values[4], f"{sheet.title}!E{row}（{incoming}）")
+            if current != previous:
+                restored[outgoing] = current - previous
+                if groups is not None:
+                    restored[incoming] = previous
+
+        if profit_check and profit_check["status"] == "found":
+            _, values = row_by_code[_ACCOUNTING_PROFIT_CODE]
+            raw_opening = values[3]
+            try:
+                opening_profit = _carryover_amount(raw_opening, "1 月 1 日指标 11623")
+            except ValueError as exc:
+                profit_check.update(status="invalid", message=str(exc))
+            else:
+                delta = Decimal(profit_check["value"]) - opening_profit
+                ok = abs(delta) <= Decimal("0.01")
+                profit_check.update(status="ok" if ok else "mismatch", opening=str(opening_profit),
+                                    difference=format(delta.normalize(), "f"),
+                                    message="损益表利润与 1 月 1 日 11623 " + ("一致" if ok else "不一致"))
+
+        def opening_value(code: str) -> Decimal:
+            row, values = row_by_code[code]
+            raw = values[3]
+            return (Decimal(0) if _cell_text(raw) == "" else
+                    _carryover_amount(raw, f"{sheet.title}!D{row}（{code}）"))
+
+        def closing_value(code: str) -> Decimal:
+            return restored[code] if code in restored else opening_value(code)
+
+        def group_total(children, value=closing_value) -> Decimal:
+            return sum((sign * value(code) for code, sign in children.items()), Decimal(0))
+
+        def missing_members(parent: str, children: Dict[str, Decimal]) -> List[str]:
+            return [code for code in (parent, *children) if code not in row_by_code]
+
+        def difference_check(label: str, difference: Decimal) -> Dict[str, Any]:
+            return {"parent": label, "difference": format(difference.normalize(), "f"),
+                    "ok": _within_cent(difference)}
+
+        recalculated = []
+        if groups:
+            try:
+                order = list(TopologicalSorter(groups).static_order())
+            except CycleError as exc:
+                cycle = " → ".join(exc.args[1])
+                raise ValueError(f"会计结转加总存在循环关系：{cycle}") from exc
+
+            # 先算直接受影响的母项，再向更高层传递。
+            for parent in order:
+                children = groups.get(parent)
+                if not children or restored.keys().isdisjoint(children):
+                    continue
+                missing_codes = missing_members(parent, children)
+                if missing_codes:
+                    raise ValueError(f"母项 {parent} 无法加总，缺少指标：" + "、".join(missing_codes))
+                restored[parent] = group_total(children)
+                recalculated.append(parent)
+
+        def validate(value):
+            checks = []
+            for parent, children in (groups or {}).items():
+                missing_codes = missing_members(parent, children)
+                if missing_codes:
+                    checks.append({"parent": parent, "missing": missing_codes})
+                else:
+                    checks.append(difference_check(parent, value(parent) - group_total(children, value)))
+            for parent, child in subsets:
+                label = f"{parent} ≥ {child}（其中）"
+                missing = [code for code in (parent, child) if code not in row_by_code]
+                if missing:
+                    checks.append({"parent": label, "missing": missing})
+                else:
+                    gap = value(parent) - value(child)
+                    result = difference_check(label, gap)
+                    result["ok"] = gap >= 0 or result["ok"]
+                    checks.append(result)
+            if groups and {"11001", "11371"} <= row_by_code.keys():
+                checks.append(difference_check(
+                    "资产合计 11001 − 负债合计 11371",
+                    value("11001") - value("11371")))
+            return checks
+
+        checks = validate(closing_value)
+        opening_checks = validate(opening_value)
+        changes = list(restored.items())
+    finally:
+        cached.close()
+
+    if preview:
+        return {"rows": [{"code": code, "value": str(amount)} for code, amount in changes],
+                "checks": checks, "opening_checks": opening_checks,
+                "recalculated": recalculated, "profit_check": profit_check}
+
+    book = load_workbook(path, keep_vba=path.suffix.lower() == ".xlsm")
+    try:
+        sheet = book.worksheets[0]
+        existing = [cell.column for cell in sheet[1][5:] if cell.value == _CARRYOVER_HEADER]
+        if len(existing) > 1:
+            raise ValueError("存在多列「12月31日还原余额」，请保留一列后再处理")
+        column = existing[0] if existing else max(sheet.max_column + 1, 6)
+        if not changes and not existing:
+            return {"path": str(path), "sheet": sheet.title, "column": "", "rows": [], "checks": checks, "opening_checks": opening_checks,
+                "recalculated": recalculated, "profit_check": profit_check}
+        sheet.cell(1, column, _CARRYOVER_HEADER)
+        if existing:
+            for row in range(2, sheet.max_row + 1):
+                cell = sheet.cell(row, column)
+                if cell.value is not None:
+                    cell.value = None
+        for outgoing, amount in changes:
+            row = row_by_code[outgoing][0]
+            cell = sheet.cell(row, column, amount)
+            cell.number_format = sheet.cell(row, 4).number_format
+        with TemporaryDirectory(prefix=".carryover-", dir=path.parent) as directory:
+            staged = Path(directory) / path.name
+            book.save(staged)
+            os.replace(staged, path)
+        return {"path": str(path), "sheet": sheet.title, "column": get_column_letter(column),
+                "rows": [{"code": code, "value": str(amount)} for code, amount in changes],
+                "checks": checks, "opening_checks": opening_checks,
+                "recalculated": recalculated, "profit_check": profit_check}
+    except PermissionError as exc:
+        raise RuntimeError(f"请先关闭 Excel/WPS 中的 {path.name}，再运行结转还原") from exc
+    finally:
+        book.close()
+
+
+def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
+                            config: Path, profit: Optional[Path] = None,
+                            confirmation: str = "", profit_choice: str = "") -> Dict[str, Any]:
+    """预览两个期间的快照，持有同一版本的确认标识后才写入。"""
+    from openpyxl import Workbook, load_workbook
+
+    if not 1900 <= year < 9999 or not region.strip():
+        raise ValueError("请选择有效的结转年度和地区")
+    if target.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise ValueError("时序表须为 .xlsx 或 .xlsm")
+    if profit is not None and region != load_config(config)["base_region"]:
+        raise ValueError("会计结转还原只处理配置中的市级基准地区")
+    files = [source, target] + ([profit, config] if profit is not None else [])
+    if len({path.resolve() for path in files}) != len(files):
+        raise ValueError("源表、时序表、损益表和配置表须为不同文件")
+
+    def revision() -> str:
+        digest = sha256(repr((year, region, profit_choice)).encode("utf-8"))
+        for path in files:
+            digest.update(str(path.resolve()).encode("utf-8"))
+            try:
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+            except FileNotFoundError:
+                raise ValueError(f"文件不存在：{path}") from None
+        return digest.hexdigest()
+
+    token = revision()
+    if confirmation and confirmation != token:
+        raise ValueError("输入或时序表已变化，请重新预览后再写入")
+    november, december, opening = f"{year}.11", f"{year}.12", f"{year + 1}.01.01"
+    source_book = read_workbook(source)
+    try:
+        if not source_book.worksheets:
+            raise ValueError("源表没有工作表")
+        raw_rows = list(source_book.worksheets[0].iter_rows(min_row=2, max_col=4, values_only=True))
+    finally:
+        source_book.close()
+    histories = read_workbook(target, include_metadata=True)
+    try:
+        if region not in histories.sheetnames:
+            raise ValueError(f"时序表没有地区工作表：{region}")
+        ws = histories[region]
+        periods = {}
+        for col, value in enumerate(ws.rows[0] if ws.rows else [], 1):
+            period = _header_period(value)
+            if col >= 4 and period in (november, december, opening):
+                if period in periods:
+                    raise ValueError(f"{region} 存在重复的期间列：{period}")
+                periods[period] = col
+        if november not in periods:
+            raise ValueError(f"{region} 时序表缺少 {november} 列")
+
+        history = {}
+        for index, row in enumerate(ws.rows[1:], 2):
+            code = _code_text(row[0]) if row else ""
+            if not code:
+                continue
+            if code in history:
+                raise ValueError(f"时序表指标代码重复：{code}")
+            history[code] = (index, row)
+
+        def existing(code: str, period: str):
+            col = periods.get(period, 0)
+            row = history.get(code, (0, []))[1]
+            return row[col - 1] if col and col <= len(row) else None
+
+        source_rows = {}
+        for raw_code, name, rowidx, raw in raw_rows:
+            code = _code_text(raw_code)
+            if not code:
+                continue
+            if code in source_rows:
+                raise ValueError(f"源表指标代码重复：{code}")
+            balance = None if _cell_text(raw) == "" else _carryover_amount(raw, f"源表指标 {code}")
+            source_rows[code] = (name, rowidx, balance)
+        if not source_rows:
+            raise ValueError("源表没有指标数据")
+
+        closing_profit = Decimal(0)
+        if profit is not None:
+            raw_profit = existing(_ACCOUNTING_PROFIT_CODE, november)
+            prior_profit = (_carryover_amount(raw_profit, f"{november} 本年利润")
+                            if _cell_text(raw_profit) else None)
+            if prior_profit != 0:
+                if not profit_choice.strip():
+                    return {"requires_profit_choice": True, "previous": november,
+                            "previous_profit": "" if prior_profit is None else str(prior_profit)}
+                closing_profit = _carryover_amount(profit_choice, "12 月末本年利润")
+
+        with TemporaryDirectory(prefix="carryover-preview-") as directory:
+            temp = Path(directory) / "source.xlsx"
+            working = Workbook()
+            working.active.append(["指标代码", "指标名称", "行序号", "1 月 1 日", "11 月 30 日"])
+            for code, (name, rowidx, balance) in source_rows.items():
+                previous = existing(code, november)
+                # 原报表只对无余额的单元格留空，结转计算按零处理。
+                if code in _TREASURY_CARRYOVER_PAIRS:
+                    if code not in history:
+                        raise ValueError(f"{november} 时序表缺少结转指标 {code}")
+                    previous = 0 if _cell_text(previous) == "" else previous
+                    balance = 0 if balance is None else balance
+                working.active.append([code, name, rowidx, balance, previous])
+            working.save(temp)
+            working.close()
+            report = (restore_accounting_carryover(temp, profit, config, preview=True,
+                                                       closing_profit=closing_profit)
+                      if profit is not None else _restore_carryover(temp, {}, preview=True))
+
+        indicators = []
+        for code in _TREASURY_CARRYOVER_PAIRS:
+            current = source_rows[code][2] or Decimal(0)
+            previous = existing(code, november)
+            prior = (_carryover_amount(previous, f"{november} 指标 {code}")
+                     if _cell_text(previous) else Decimal(0))
+            if current != prior:
+                indicators.append(code)
+        if profit is not None and "11623" in source_rows and "11623" in history:
+            current = source_rows["11623"][2]
+            previous = existing("11623", november)
+            if (current and _cell_text(previous)
+                    and _carryover_amount(previous, f"{november} 指标 11623") == 0):
+                indicators.append("11623")
+        report["carryover_indicators"] = indicators
+
+        restored = {item["code"]: Decimal(item["value"]) for item in report["rows"]}
+        overwrite = []
+        for code, (_, _, balance) in source_rows.items():
+            for period, new_value in ((december, restored.get(code, balance)), (opening, balance)):
+                old_value = existing(code, period)
+                if _cell_text(old_value) != "" and (
+                        new_value is None or _carryover_amount(old_value, f"{period} 指标 {code}") != new_value):
+                    overwrite.append({"code": code, "period": period, "old": str(old_value),
+                                      "new": "" if new_value is None else str(new_value)})
+        for item in report["rows"]:
+            name, _, balance = source_rows[item["code"]]
+            item["name"] = _cell_text(name)
+            item["opening"] = "" if balance is None else str(balance)
+        report.update(path=str(target), region=region, previous=november, closing=december,
+                      opening=opening, count=len(source_rows), overwrite=overwrite,
+                      confirmation=token, written=False)
+        if not confirmation:
+            return report
+
+        book = load_workbook(target, keep_vba=target.suffix.lower() == ".xlsm")
+        try:
+            for region_sheet in book.worksheets:
+                if _cell_text(region_sheet["A1"].value) == "指标代码":
+                    region_sheet.sheet_view.showZeros = False
+            sheet = book[region]
+            closing_col = periods.get(december) or sheet.max_column + 1
+            sheet.cell(1, closing_col, december)
+            opening_col = periods.get(opening) or sheet.max_column + 1
+            sheet.cell(1, opening_col, opening)
+            for header in sheet[1][3:]:
+                period = _header_period(header.value)
+                if re.fullmatch(r"\d{4}\.01(?:\.01)?", period):
+                    header.value = _period_label(period)
+            for code, (name, rowidx, balance) in source_rows.items():
+                if code in history:
+                    row = history[code][0]
+                else:
+                    row = sheet.max_row + 1
+                    sheet.cell(row, 1, code).number_format = "@"
+                    sheet.cell(row, 2, name)
+                    sheet.cell(row, 3, rowidx)
+                for col, value in ((closing_col, restored.get(code, balance)), (opening_col, balance)):
+                    cell = sheet.cell(row, col)
+                    if cell.data_type == "f":
+                        raise ValueError(f"时序目标单元格 {cell.coordinate} 包含公式，无法覆盖")
+                    cell.value = value
+
+            _sort_openpyxl_period_columns(histories, sheet, ws)
+            with TemporaryDirectory(prefix=".carryover-", dir=target.parent) as directory:
+                staged = Path(directory) / target.name
+                book.save(staged)
+                if revision() != token:
+                    raise ValueError("写入期间输入文件有变化，请重新预览")
+                os.replace(_restore_timeseries_formula_caches(staged, histories, book), target)
+            report["written"] = True
+            return report
+        except PermissionError as exc:
+            raise RuntimeError(f"请关闭 Excel/WPS 中的 {target.name} 后重试") from exc
+        finally:
+            book.close()
+    finally:
+        histories.close()
 
 
 # ---------------------------------------------------------------- 内存快照模型
@@ -324,7 +925,7 @@ def _write_back(ts: FastWorkbook, region: str,
             ind["dups"] = []
     for c, period in cols.items():
         cell = ws.cell(1, c)
-        cell.value = period
+        cell.value = _period_label(period)
     r_next = ws.max_row + 1
     for code in new_rows:
         ind = model[code]
@@ -454,6 +1055,47 @@ def _verify_written_values(wb: FastWorkbook, expected: Dict[Tuple[str, str, str]
     return issues
 
 
+def _check_accounting_relationships(wb: FastWorkbook, base: str, periods: set,
+                                    config_path: Path, filename: str) -> List[List[Any]]:
+    if not periods or base not in wb.sheetnames or not config_path.is_file():
+        return []
+    config = read_workbook(config_path)
+    try:
+        groups, subsets = _accounting_relationships(config)
+    finally:
+        config.close()
+    cols, indicators = _snapshot(wb[base])
+    issues = []
+    for col, period in cols.items():
+        if period not in periods:
+            continue
+
+        def balance(code: str) -> Decimal:
+            return Decimal(str(indicators[code]["vals"].get(col, 0)))
+
+        def check(parent: str, children: Dict[str, Decimal], subset: bool = False) -> None:
+            missing = [code for code in (parent, *children) if code not in indicators]
+            label = "其中关系（母项 ≥ 其中项）" if subset else "母项加总"
+            name = indicators.get(parent, {}).get("name", "")
+            if missing:
+                issues.append([period, base, parent, name, label + "缺少指标：" + "、".join(missing),
+                               "", "", "", "", "", "会计校验", filename, datetime.now()])
+                return
+            current = balance(parent)
+            expected = sum((sign * balance(code) for code, sign in children.items()), Decimal(0))
+            gap = current - expected
+            if _within_cent(gap) or (subset and gap >= 0):
+                return
+            issues.append([period, base, parent, name, label + "不平", float(current), "",
+                           float(expected), "", float(gap), "会计校验", filename, datetime.now()])
+
+        for parent, children in groups.items():
+            check(parent, children)
+        for parent, child in subsets:
+            check(parent, {child: Decimal(1)}, subset=True)
+    return issues
+
+
 def _check_saved_totals(wb: FastWorkbook, base: str, regions: List[Dict[str, Any]],
                         periods: set, tolerance: float, whitelist: set,
                         biz_label: str, ts_name: str,
@@ -569,7 +1211,10 @@ def _restore_timeseries_formula_caches(staged: Path, ts: FastWorkbook, book) -> 
 @contextmanager
 def _stage_timeseries(ts: FastWorkbook, path: Path, original_rows):
     """保存并回读明细，校验结果写完后再替换原簿。"""
+    for sheet in ts.worksheets:
+        sheet.hide_zero_values = _cell_text(sheet.cell(1, 1).value) == "指标代码"
     if original_rows is None:
+        _sort_fast_period_columns(ts)
         ts.save(path)
         yield read_workbook(path)
         ts.save(path)
@@ -591,6 +1236,8 @@ def _stage_timeseries(ts: FastWorkbook, path: Path, original_rows):
                 continue
             source = ts[name]
             sheet = book[name] if name in book.sheetnames else book.create_sheet(name)
+            if source.hide_zero_values:
+                sheet.sheet_view.showZeros = False
             baseline = original_rows.get(name, [])
             for batch in source.deleted_row_batches:
                 for row in batch:
@@ -615,6 +1262,10 @@ def _stage_timeseries(ts: FastWorkbook, path: Path, original_rows):
                             cell.data_type = "s"
                     if text_column:
                         cell.number_format = "@"
+
+        for source in ts.worksheets:
+            if source.hide_zero_values and source.title in book.sheetnames:
+                _sort_openpyxl_period_columns(ts, book[source.title], source)
 
         # 即使没有数据页，也需要一个可见工作表才能进行回读。
         if "校验结果" not in book.sheetnames:
@@ -1040,6 +1691,10 @@ def run_accounting(timeseries_path: Path, source_paths: List[Path],
                 saved_ts, base, regions, processed_periods, tol, wl,
                 "会计校验", ts_path.name, pre_adjust)
             issues.extend(total_issues)
+            logic_issues = _check_accounting_relationships(
+                saved_ts, base, processed_periods, config_xlsx, ts_path.name)
+            issues.extend(logic_issues)
+            stats["logic_bad"] = len(logic_issues)
         finally:
             saved_ts.close()
         _write_result_sheet(ts, issues, "会计校验")

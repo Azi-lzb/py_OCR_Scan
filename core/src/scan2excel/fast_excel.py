@@ -113,6 +113,7 @@ class FastWorksheet:
         self.formula_cells: Dict[Tuple[int, int], str] = {}
         self.conditional_formats: List[ConditionalFormat] = []
         self.deleted_row_batches: List[List[int]] = []
+        self.hide_zero_values = False
         # 需要强制"文本"格式的列（1 基）；写盘时给整列挂 Excel 文本格式，
         # 用户后续手工输入的数字代码也不会被 Excel 转成数值。
         self.text_columns: set[int] = set()
@@ -510,6 +511,8 @@ def _write_xlsxwriter(path: Path, workbook: FastWorkbook) -> None:
         sheets = workbook.worksheets or [FastWorksheet("Sheet1")]
         for data in sheets:
             ws = writer.add_worksheet(data.title)
+            if data.hide_zero_values:
+                ws.hide_zero()
             if data.state == "veryHidden":
                 ws.very_hidden()
             elif not data.visible:
@@ -606,6 +609,8 @@ def _write_openpyxl(path: Path, workbook: FastWorkbook) -> None:
     try:
         for data in workbook.worksheets or [FastWorksheet("Sheet1")]:
             sheet = old_book.create_sheet(title=data.title)
+            if data.hide_zero_values:
+                sheet.sheet_view.showZeros = False
             if data.state in ("hidden", "veryHidden"):
                 sheet.sheet_state = data.state
             for col in sorted(data.text_columns):

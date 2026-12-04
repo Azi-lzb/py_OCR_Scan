@@ -681,12 +681,16 @@ try{(function(){var m=localStorage.getItem('uiTheme');if(m==='夜间'||m==='深�
       <option value="宽表汇总">按配置汇总</option>
       <option value="国库数据校验归集">国库数据校验归集</option>
       <option value="会计数据补录校验">会计数据补录校验</option>
+      <option value="国库结转还原">国库结转还原</option>
+      <option value="会计结转还原">会计结转还原</option>
     </select>
     <button id="btnDpSource" class="btn">选择源文件</button>
     <button id="btnDpTs" class="btn" style="display:none">选择时序表</button>
     <button id="btnDpFee" class="btn" style="display:none">选择费用余额表</button>
+    <button id="btnDpCarryoverConfig" class="btn" style="display:none">配置损益映射</button>
     <button id="btnDpSrcClear" class="btn" style="display:none">清空源文件</button>
     <button id="btnDpConfirm" class="btn primary" style="display:none">确认补录</button>
+    <button id="btnCarryoverWrite" class="btn primary" style="display:none">确认写入时序</button>
     <span class="spacer"></span>
     <button id="btnDpRun" class="btn primary" disabled>按配置汇总</button>
   </div>
@@ -694,8 +698,20 @@ try{(function(){var m=localStorage.getItem('uiTheme');if(m==='夜间'||m==='深�
     <div class="gen-card" style="width:100%">
       <div class="gen-card-title">文件</div>
       <div class="gen-row"><div class="gen-row-name">源文件</div><div class="gen-row-desc" id="dpSource">—</div></div>
+      <div class="gen-row" id="rowCarryoverPeriod" style="display:none">
+        <div class="gen-row-name">结转年度和地区</div>
+        <div class="gen-row-right">
+          <input id="carryoverYear" class="gen-select" type="number" min="1900" max="9998" aria-label="结转年度">
+          <input id="carryoverRegion" class="gen-select" type="text" value="惠州市" aria-label="时序工作表名称">
+        </div>
+      </div>
+      <div class="gen-row" id="rowCarryoverProfit" style="display:none">
+        <label class="gen-row-name" for="carryoverProfit">11623 的 12 月末余额</label>
+        <div class="gen-row-desc" id="carryoverProfitHint"></div>
+        <input id="carryoverProfit" class="gen-select" inputmode="decimal" placeholder="输入金额后重新预览">
+      </div>
       <div class="gen-row" id="rowTs" style="display:none"><div class="gen-row-name">时序表</div><div class="gen-row-desc" id="dpTs">—</div></div>
-      <div class="gen-row" id="rowFee" style="display:none"><div class="gen-row-name">费用余额表</div><div class="gen-row-desc" id="dpFee">—</div></div>
+      <div class="gen-row" id="rowFee" style="display:none"><div class="gen-row-name" id="dpFeeName">费用余额表</div><div class="gen-row-desc" id="dpFee">—</div></div>
       <div class="gen-row" id="rowCfg"><div class="gen-row-name">规则配置</div><div class="gen-row-desc" id="dpConfig">—</div></div>
       <div class="gen-row" id="rowExports" style="display:none"><div class="gen-row-name">输出目录</div><div class="gen-row-desc" id="dpExports">—</div></div>
     </div>
@@ -704,6 +720,8 @@ try{(function(){var m=localStorage.getItem('uiTheme');if(m==='夜间'||m==='深�
       <div class="gen-row" id="rowExpWide"><div class="gen-row-name">按配置汇总</div><div class="gen-row-desc">按 config 规则把源文件所有 sheet 摊平成宽表（pytools 3.9.8 同款）：行=源数据行（行头取合并格锚点，中缝表头也各占一行），列=列头路径，直接可 SUMIFS 引用。</div></div>
       <div class="gen-row" id="rowExpTs" style="display:none"><div class="gen-row-name">国库数据校验归集</div><div class="gen-row-desc">把多份「YYYY.MM 地区名.xls」指标表（代码/名称/行序号/余额）按文件名归集进时序表（每地区一 sheet、行=指标、列=月份），随后做总分校验（市级 vs Σ县区）与不应有数校验（惠阳/博罗/龙门），结果写进时序表的「校验结果」sheet。规则（取数列/容差/地区/白名单）在 config.xlsx 的「归集配置/地区规则/白名单」可配。</div></div>
       <div class="gen-row" id="rowExpAc" style="display:none"><div class="gen-row-name">会计数据补录校验</div><div class="gen-row-desc">录入系统前的数据处理：惠州市会计表 5 个费用指标（11367~11370、11631）全 0 时，从费用余额表按「补录映射」补录并联动父项，另存 *_已补录* 副本；随后与国库同口径归集校验进会计时序表。</div></div>
+      <div class="gen-row" id="rowExpCarryover" style="display:none"><div class="gen-row-name">国库结转还原</div><div class="gen-row-desc">选择 1 月 1 日指标表和时序表。程序读取时序中的 11 月末余额，预览后写入 12 月末及 1 月 1 日两列。</div></div>
+      <div class="gen-row" id="rowExpAccountingCarryover" style="display:none"><div class="gen-row-name">会计结转还原</div><div class="gen-row-desc">选择 1 月 1 日指标表、时序表和损益表。程序读取 11 月末余额，按配置映射损益、重算母项并校验，预览后写入时序。</div></div>
       <div class="gen-row"><div class="gen-row-name" id="dpResultName">汇总结果</div><div class="gen-row-desc" id="dpResult">—</div></div>
       <div class="gen-row" id="rowTarget"><div class="gen-row-name">写入目标</div><div class="gen-row-desc" id="dpTarget">—</div></div>
     </div>
@@ -1812,6 +1830,72 @@ function plink(p){
   var s = esc(p);
   return '<span class="plink" data-path="' + s + '">' + s + '</span>';
 }
+var carryoverPreview = null;
+function clearCarryoverPreview(){
+  carryoverPreview = null;
+  $("btnCarryoverWrite").style.display = "none";
+}
+function resetCarryoverInput(){
+  clearCarryoverPreview();
+  $("carryoverProfit").value = "";
+  $("rowCarryoverProfit").style.display = "none";
+}
+function showCarryoverReport(report){
+  var html = "<div>" + esc(report.region + " · " + report.count + " 个指标 · "
+    + report.closing + " / " + report.opening) + "　" + plink(report.path) + "</div>";
+  var indicators = report.carryover_indicators || [];
+  if(indicators.length){
+    var evidence = indicators.map(function(code){
+      return code === "11623" ? "11623 本年利润（11 月末为 0、源表非 0）" : code + " 余额有变化";
+    });
+    html += "<div>" + esc("发现年初结转特征：" + evidence.join("；")) + "</div>";
+  } else {
+    html += "<div>未发现年初结转特征，请核对源表日期。</div>";
+  }
+  if(report.rows.length){
+    html += '<table><thead><tr><th>指标代码</th><th>指标名称</th><th>1 月 1 日</th><th>12 月末</th></tr></thead><tbody>'
+      + report.rows.map(function(row){
+        return "<tr>" + [row.code, row.name, row.opening, row.value].map(function(value){
+          return "<td>" + esc(value) + "</td>";
+        }).join("") + "</tr>";
+      }).join("") + "</tbody></table>";
+  } else {
+    html += "<div>结转差值均为 0，12 月末与 1 月 1 日采用相同余额。</div>";
+  }
+  if(report.recalculated.length){
+    html += "<div>" + esc("重算母项：" + report.recalculated.join("、")) + "</div>";
+  }
+  var profitCheck = report.profit_check;
+  if(profitCheck){
+    var comparison = profitCheck.message;
+    if(profitCheck.opening !== undefined){
+      comparison += "。损益表 " + profitCheck.name + "（" + profitCheck.cell + "）"
+        + profitCheck.value + "，1 月 1 日 11623 为 " + profitCheck.opening
+        + "，差额 " + profitCheck.difference;
+    }
+    html += "<div>" + esc(comparison) + "</div>";
+  }
+  function showChecks(label, checks){
+    if(!checks.length) return;
+    var warnings = checks.filter(function(check){ return !check.ok; });
+    html += "<div>" + esc(label + "：" + (checks.length - warnings.length)
+      + "/" + checks.length + " 组通过") + "</div>";
+    warnings.forEach(function(check){
+      var detail = check.missing ? "缺少 " + check.missing.join("、") : "差额 " + check.difference;
+      html += "<div>" + esc(check.parent + "：" + detail) + "</div>";
+    });
+  }
+  showChecks("12 月 31 日还原数校验", report.checks);
+  showChecks("1 月 1 日原数校验", report.opening_checks || []);
+  if(report.overwrite.length){
+    html += "<details><summary>" + esc(report.overwrite.length + " 个已有余额有差异") + "</summary>"
+      + report.overwrite.map(function(row){
+        return "<div>" + esc(row.period + " · " + row.code + "：" + row.old + " → "
+          + (row.new === "" ? "空白" : row.new)) + "</div>";
+      }).join("") + "</details>";
+  }
+  $("dpResult").innerHTML = html;
+}
 function renderDp(){
   var mode = S.dp_mode || "宽表汇总";
   var sel = $("dpModeSel");
@@ -1819,20 +1903,33 @@ function renderDp(){
   var wide = mode === "宽表汇总";
   var isTs = mode === "国库数据校验归集";
   var isAc = mode === "会计数据补录校验";
+  var isAccountingCarryover = mode === "会计结转还原";
+  var isCarryover = mode === "国库结转还原" || isAccountingCarryover;
+  var dp = S.dp || {};
+  var carryover = isAccountingCarryover ? dp.accounting_carryover : dp.treasury_carryover;
+  var carryoverTs = isAccountingCarryover ? dp.accounting_carryover_ts : dp.treasury_carryover_ts;
   var tsx = (isTs ? S.ts : S.ac) || {};
   var cfg = (S.dp || {}).config || "";
   $("dpConfig").innerHTML = cfg ? plink(cfg) : "data/config/config.xlsx";
   var ex = S.exports_dir || "";
   $("dpExports").innerHTML = ex ? plink(ex) : "—";
-  $("rowTs").style.display = (isTs || isAc) ? "" : "none";
-  $("rowFee").style.display = isAc ? "" : "none";
+  $("rowTs").style.display = (isTs || isAc || isCarryover) ? "" : "none";
+  $("rowCarryoverPeriod").style.display = isCarryover ? "" : "none";
+  $("rowFee").style.display = (isAc || isAccountingCarryover) ? "" : "none";
+  $("dpFeeName").textContent = isAccountingCarryover ? "损益表" : "费用余额表";
   $("rowExpWide").style.display = wide ? "" : "none";
   $("rowExpTs").style.display = isTs ? "" : "none";
   $("rowExpAc").style.display = isAc ? "" : "none";
-  $("btnDpTs").style.display = (isTs || isAc) ? "" : "none";
-  $("btnDpFee").style.display = isAc ? "" : "none";
+  $("rowExpCarryover").style.display = mode === "国库结转还原" ? "" : "none";
+  $("rowExpAccountingCarryover").style.display = isAccountingCarryover ? "" : "none";
+  $("rowCfg").style.display = mode === "国库结转还原" ? "none" : "";
+  $("btnDpTs").style.display = (isTs || isAc || isCarryover) ? "" : "none";
+  $("btnCarryoverWrite").style.display = isCarryover && carryoverPreview ? "" : "none";
+  $("btnDpFee").style.display = (isAc || isAccountingCarryover) ? "" : "none";
+  $("btnDpFee").textContent = isAccountingCarryover ? "选择损益表" : "选择费用余额表";
+  $("btnDpCarryoverConfig").style.display = isAccountingCarryover ? "" : "none";
   $("btnDpSrcClear").style.display = (isTs || isAc) ? "" : "none";
-  $("dpResultName").textContent = wide ? "汇总结果" : "校验结果";
+  $("dpResultName").textContent = wide ? "汇总结果" : (isCarryover ? "还原结果" : "校验结果");
   $("rowTarget").style.display = wide ? "" : "none";
   $("rowExports").style.display = wide ? "" : "none";
   $("cardTsOut").style.display = (isTs || isAc) ? "" : "none";
@@ -1848,6 +1945,8 @@ function renderDp(){
   if(wide){
     var s = (S.dp || {}).source || "";
     $("dpSource").innerHTML = s ? plink(s) : "未选择（点击「选择源文件」）";
+  } else if(isCarryover){
+    $("dpSource").innerHTML = carryover ? plink(carryover) : "未选择（点击「选择源文件」）";
   } else {
     $("dpSource").innerHTML = sources.length
       ? sources.map(function(p, i){
@@ -1858,16 +1957,37 @@ function renderDp(){
         }).join("")
       : "未选择（点击「选择源文件」可多选）";
   }
-  $("dpTs").innerHTML = tsx.timeseries ? plink(tsx.timeseries) : "未选择";
-  if(isAc) $("dpFee").innerHTML = tsx.fee ? plink(tsx.fee) : "未选择";
-  $("btnDpRun").textContent = wide ? "按配置汇总" : (isTs ? "归集并校验" : "补录并校验");
-  var can = !S.busy && (wide ? !!((S.dp || {}).source)
-      : (isTs ? !!tsx.timeseries && sources.length > 0
-              : !!tsx.timeseries && !!tsx.fee && sources.length > 0));
+  var timeseries = isCarryover ? carryoverTs : tsx.timeseries;
+  $("dpTs").innerHTML = timeseries ? plink(timeseries) : "未选择";
+  if(isAc || isAccountingCarryover){
+    var fee = isAccountingCarryover ? dp.accounting_profit : tsx.fee;
+    $("dpFee").innerHTML = fee ? plink(fee) : "未选择";
+  }
+  $("btnDpRun").textContent = isCarryover ? "预览结转还原"
+      : (wide ? "按配置汇总" : (isTs ? "归集并校验" : "补录并校验"));
+  var can = !S.busy && !S.excel_io_busy && (isCarryover ? !!carryover && !!carryoverTs && (!isAccountingCarryover || !!dp.accounting_profit)
+      : wide ? !!((S.dp || {}).source)
+      : !!tsx.timeseries && sources.length > 0 && (isTs || !!tsx.fee));
   $("btnDpRun").disabled = !can;
 }
 (function initDp(){
+  var today = new Date();
+  $("carryoverYear").value = today.getFullYear() - (today.getMonth() === 0 ? 1 : 0);
+  $("carryoverYear").addEventListener("input", resetCarryoverInput);
+  $("carryoverRegion").addEventListener("input", resetCarryoverInput);
+  $("carryoverProfit").addEventListener("input", clearCarryoverPreview);
+  $("btnCarryoverWrite").addEventListener("click", function(){
+    if(!carryoverPreview) return;
+    var preview = carryoverPreview;
+    clearCarryoverPreview();
+    api("carryover_run", preview.year, preview.region, preview.confirmation, preview.profitChoice).then(function(report){
+      showCarryoverReport(report);
+      toast("已写入 12 月末和 1 月 1 日两列", "ok");
+    }).catch(function(e){ toast(e.message || String(e), "err"); })
+      .then(function(){ renderDp(); });
+  });
   $("dpModeSel").addEventListener("change", function(){
+    resetCarryoverInput();
     api("set_dp_mode", $("dpModeSel").value).then(function(st){
       S = st; renderDp();
       $("dpResult").innerHTML = "—";
@@ -1881,6 +2001,17 @@ function renderDp(){
     }).catch(function(e){ toast(e.message || String(e), "err"); });
   });
   $("btnDpSource").addEventListener("click", function(){
+    resetCarryoverInput();
+    if(S.dp_mode === "国库结转还原" || S.dp_mode === "会计结转还原"){
+      var accounting = S.dp_mode === "会计结转还原";
+      if(S.file_picker_mode === "浏览器内置"){
+        browserPick(accounting ? "dp-accounting-carryover" : "dp-carryover");
+        return;
+      }
+      api("dp_pick", accounting ? "accounting_carryover" : "treasury_carryover").then(function(st){ S = st; renderDp(); })
+        .catch(function(e){ toast(e.message || String(e), "err"); });
+      return;
+    }
     if(S.dp_mode !== "宽表汇总"){
       if(S.file_picker_mode === "浏览器内置"){ browserPick("dp-sources"); return; }
       api("dp_pick_file", "sources").then(function(st){ S = st; renderDp(); })
@@ -1892,13 +2023,34 @@ function renderDp(){
       .catch(function(e){ toast(e.message || String(e), "err"); });
   });
   $("btnDpTs").addEventListener("click", function(){
+    resetCarryoverInput();
+    if(S.dp_mode === "国库结转还原" || S.dp_mode === "会计结转还原"){
+      var accounting = S.dp_mode === "会计结转还原";
+      if(S.file_picker_mode === "浏览器内置"){
+        browserPick(accounting ? "dp-accounting-carryover-ts" : "dp-treasury-carryover-ts");
+        return;
+      }
+      api("dp_pick", accounting ? "accounting_carryover_ts" : "treasury_carryover_ts")
+        .then(function(st){ S = st; renderDp(); })
+        .catch(function(e){ toast(e.message || String(e), "err"); });
+      return;
+    }
     if(S.file_picker_mode === "浏览器内置"){ browserPick("dp-ts"); return; }
     api("dp_pick_file", "timeseries").then(function(st){ S = st; renderDp(); })
       .catch(function(e){ toast(e.message || String(e), "err"); });
   });
+  $("btnDpCarryoverConfig").addEventListener("click", function(){
+    api("accounting_carryover_config").then(function(path){ return api("open_path", path); })
+      .catch(function(e){ toast(e.message || String(e), "err"); });
+  });
   $("btnDpFee").addEventListener("click", function(){
-    if(S.file_picker_mode === "浏览器内置"){ browserPick("dp-fee"); return; }
-    api("dp_pick_file", "fee").then(function(st){ S = st; renderDp(); })
+    resetCarryoverInput();
+    var accounting = S.dp_mode === "会计结转还原";
+    if(S.file_picker_mode === "浏览器内置"){
+      browserPick(accounting ? "dp-accounting-profit" : "dp-fee");
+      return;
+    }
+    api("dp_pick_file", accounting ? "accounting_profit" : "fee").then(function(st){ S = st; renderDp(); })
       .catch(function(e){ toast(e.message || String(e), "err"); });
   });
   $("btnDpSrcClear").addEventListener("click", function(){
@@ -1907,6 +2059,31 @@ function renderDp(){
   });
   $("btnDpRun").addEventListener("click", function(){
     var mode = S.dp_mode || "宽表汇总";
+    if(mode === "国库结转还原" || mode === "会计结转还原"){
+      clearCarryoverPreview();
+      $("btnDpRun").disabled = true;
+      var year = Number($("carryoverYear").value);
+      var region = $("carryoverRegion").value.trim();
+      var profitChoice = $("carryoverProfit").value.trim();
+      api("carryover_run", year, region, "", profitChoice).then(function(report){
+        if(S.dp_mode !== mode || Number($("carryoverYear").value) !== year
+            || $("carryoverRegion").value.trim() !== region
+            || $("carryoverProfit").value.trim() !== profitChoice) return;
+        if(report.requires_profit_choice){
+          $("rowCarryoverProfit").style.display = "";
+          var prior = report.previous_profit === "" ? "缺失" : report.previous_profit;
+          $("carryoverProfitHint").textContent = report.previous + " 本年利润：" + prior;
+          $("dpResult").textContent = "请确认 11623 的 12 月末余额后重新预览。";
+          $("carryoverProfit").focus();
+          return;
+        }
+        carryoverPreview = {year: year, region: region, confirmation: report.confirmation, profitChoice: profitChoice};
+        showCarryoverReport(report);
+        toast("预览完成，确认后写入时序", "ok");
+      }).catch(function(e){ toast(e.message || String(e), "err"); })
+        .then(function(){ renderDp(); });
+      return;
+    }
     if(mode === "国库数据校验归集"){
       $("btnDpRun").disabled = true;
       $("btnDpRun").textContent = "归集校验中…";
@@ -1958,13 +2135,13 @@ function renderDp(){
         } else {
           var real2 = (res.total_bad || 0) - (res.wl_hit || 0);
           var writeBad2 = res.write_mismatches || 0;
-          var hardErrors2 = real2 + (res.no_data_bad || 0) + writeBad2;
+          var hardErrors2 = real2 + (res.no_data_bad || 0) + writeBad2 + (res.logic_bad || 0);
           var wlNote2 = (res.wl_hit > 0) ? "（含白名单 " + res.wl_hit + " 条）" : "";
           $("btnDpConfirm").style.display = "none";
           $("dpResult").innerHTML = "归集 " + res.files + " 个源文件、写入 " + res.cells
             + " 格；回读核对 " + (res.write_checks || 0) + " 格、不符 " + writeBad2
             + "；总分异常 " + res.total_bad
-            + wlNote2 + "、不应有数 " + res.no_data_bad;
+            + wlNote2 + "、不应有数 " + res.no_data_bad + "、表内勾稽不符 " + (res.logic_bad || 0);
           $("dpTsOut").innerHTML = "归集写入 → " + plink(res.result_path)
             + "（校验结果见时序表内「校验结果」sheet）" + dedupNote(res);
           $("dpAcBf").innerHTML = "无需补录（未检测到费用指标全 0 的惠州市文件）";
@@ -1995,7 +2172,7 @@ function renderDp(){
       $("btnDpConfirm").style.display = "none";
       var real3 = (res.total_bad || 0) - (res.wl_hit || 0);
       var writeBad3 = res.write_mismatches || 0;
-      var hardErrors3 = real3 + (res.no_data_bad || 0) + writeBad3;
+      var hardErrors3 = real3 + (res.no_data_bad || 0) + writeBad3 + (res.logic_bad || 0);
       var wlNote3 = (res.wl_hit > 0) ? "（含白名单 " + res.wl_hit + " 条）" : "";
       var copiesHtml = (res.copies || []).length
         ? "<br>已补录副本：<br>" + (res.copies || []).map(function(cp){
@@ -2004,7 +2181,7 @@ function renderDp(){
         : "";
       $("dpResult").innerHTML = "已补录 " + res.backfilled + " 个惠州市文件；归集 "
         + res.files + " 个源文件；总分异常 "
-        + res.total_bad + wlNote3 + "、不应有数 " + res.no_data_bad
+        + res.total_bad + wlNote3 + "、不应有数 " + res.no_data_bad + "、表内勾稽不符 " + (res.logic_bad || 0)
         + "、回读核对 " + (res.write_checks || 0) + " 格、不符 " + writeBad3;
       $("dpAcBf").innerHTML = "补录 " + res.backfilled + " 个惠州市文件（费用四项 + 增加值 + 父项联动）";
       $("dpAcCopies").innerHTML = (res.copies || []).length
@@ -2479,6 +2656,11 @@ var PICK_SPEC = {
   "images-ocr":  { multi: true,  accept: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.webp,.heic,.heif,.pdf" },
   "images-scan": { multi: true,  accept: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.webp,.heic,.heif,.pdf" },
   "dp-source":   { multi: false, accept: ".xlsx,.xlsm" },
+  "dp-carryover": { multi: false, accept: ".xls,.xlsx,.xlsm" },
+  "dp-accounting-carryover": { multi: false, accept: ".xls,.xlsx,.xlsm" },
+  "dp-treasury-carryover-ts": { multi: false, accept: ".xlsx,.xlsm" },
+  "dp-accounting-carryover-ts": { multi: false, accept: ".xlsx,.xlsm" },
+  "dp-accounting-profit": { multi: false, accept: ".xls,.xlsx,.xlsm" },
   "dp-ts":       { multi: false, accept: ".xlsx,.xlsm" },
   "dp-fee":      { multi: false, accept: ".xls,.xlsx,.xlsm" },
   "dp-sources":  { multi: true,  accept: ".xls,.xlsx,.xlsm" },
@@ -2518,6 +2700,17 @@ function submitUpload(kind, items){
   api("upload_files", items).then(function(res){
     var ps = res.paths || [];
     if(!ps.length){ toast("上传失败：没有有效文件", "err"); return; }
+    if(kind === "dp-carryover" || kind === "dp-accounting-carryover")
+      return api("dp_pick", kind === "dp-carryover" ? "treasury_carryover" : "accounting_carryover", ps[0]).then(function(st){
+        S = st; renderDp(); toast("已选择源表上传副本", "ok");
+      });
+    if(kind === "dp-treasury-carryover-ts" || kind === "dp-accounting-carryover-ts")
+      return api("dp_pick", kind === "dp-treasury-carryover-ts" ? "treasury_carryover_ts" : "accounting_carryover_ts", ps[0])
+        .then(function(st){ S = st; renderDp(); toast("已选择上传副本，结果会写入该副本", "ok"); });
+    if(kind === "dp-accounting-profit")
+      return api("dp_pick", "accounting_profit", ps[0]).then(function(st){
+        S = st; renderDp(); toast("已选择损益表", "ok");
+      });
     if(kind === "dp-source")
       return api("dp_pick", "source", ps[0]).then(function(st){ S = st; renderDp(); toast("已选择源文件", "ok"); });
     if(kind === "dp-ts")
