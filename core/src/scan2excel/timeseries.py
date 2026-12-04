@@ -7,12 +7,17 @@
 时序表内写「校验结果」（13 列）。
 全部规则读 config.xlsx：归集配置/地区规则/白名单/补录映射 四 sheet。
 
-性能关键：输入用 python-calamine 读取，运算在内存快照完成，输出整簿用
-XlsxWriter 重建。
+运算在内存快照完成，默认快速重建，也可用 openpyxl 保留原簿格式。
 """
 from __future__ import annotations
 
+import math
+import os
 import re
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+from xml.sax.saxutils import escape
+from zipfile import ZipFile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -298,6 +303,7 @@ def _write_back(ts: FastWorkbook, region: str,
             ind["dups"] = []
         drop = set()
     if drop:
+        ws.deleted_row_batches.append(sorted(drop, reverse=True))
         renumber: Dict[int, int] = {}
         kept: List[List[Any]] = []
         for old_row, values in enumerate(ws.rows, 1):
@@ -502,9 +508,153 @@ def _check_saved_totals(wb: FastWorkbook, base: str, regions: List[Dict[str, Any
     return issues, len(issues), whitelist_hits
 
 
+def _original_rows(ts: FastWorkbook, preserve_format: bool):
+    if preserve_format:
+        return {sheet: [row[:] for row in ts[sheet].rows] for sheet in ts.sheetnames}
+    return None
+
+
+# openpyxl 生成的公式单元格带空 <v>。仅补写缓存，保留工作表其余 XML。
+_EMPTY_FORMULA_CACHE = re.compile(
+    rb'<c r="([A-Z]+[0-9]+)"([^>]*)>(<f(?: [^>]*)?>[^<]*</f>)<v></v></c>'
+)
+
+
+def _restore_timeseries_formula_caches(staged: Path, ts: FastWorkbook, book) -> Path:
+    from openpyxl.utils.cell import get_column_letter
+
+    parts = {}
+    for index, sheet in enumerate(book.worksheets, 1):
+        if sheet.title not in ts.sheetnames or sheet.title == "校验结果":
+            continue
+        source = ts[sheet.title]
+        cached = {}
+        for row, col in source.formula_cells:
+            value = source.cell(row, col).value
+            if isinstance(value, bool):
+                kind, text = "b", str(int(value))
+            elif isinstance(value, (int, float)) and math.isfinite(value):
+                kind, text = "n", str(value)
+            elif isinstance(value, str) and value:
+                kind, text = "str", escape(value)
+            else:
+                continue
+            address = f"{get_column_letter(col)}{row}".encode("ascii")
+            cached[address] = kind.encode("ascii"), text.encode("utf-8")
+        if cached:
+            parts[f"xl/worksheets/sheet{index}.xml"] = cached
+    if not parts:
+        return staged
+
+    restored = staged.with_name("cached-" + staged.name)
+    with ZipFile(staged) as source_zip, ZipFile(restored, "w") as target_zip:
+        for entry in source_zip.infolist():
+            data = source_zip.read(entry)
+            cached = parts.get(entry.filename)
+            if cached:
+                def restore(match):
+                    address, attrs, formula = match.groups()
+                    if address not in cached:
+                        return match[0]
+                    kind, value = cached[address]
+                    attrs = re.sub(rb' t="[^"]*"', b"", attrs)
+                    return (b'<c r="' + address + b'"' + attrs + b' t="' + kind +
+                            b'">' + formula + b'<v>' + value + b'</v></c>')
+
+                data = _EMPTY_FORMULA_CACHE.sub(restore, data)
+            target_zip.writestr(entry, data)
+    return restored
+
+
+@contextmanager
+def _stage_timeseries(ts: FastWorkbook, path: Path, original_rows):
+    """保存并回读明细，校验结果写完后再替换原簿。"""
+    if original_rows is None:
+        ts.save(path)
+        yield read_workbook(path)
+        ts.save(path)
+        return
+
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.cell.cell import MergedCell
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existed = path.is_file()
+    book = load_workbook(path) if existed else Workbook()
+    try:
+        if not existed:
+            book.remove(book.active)
+        if "log" in book.sheetnames and "log" not in ts.sheetnames:
+            del book["log"]
+        for name in ts.sheetnames:
+            if name == "校验结果":
+                continue
+            source = ts[name]
+            sheet = book[name] if name in book.sheetnames else book.create_sheet(name)
+            baseline = original_rows.get(name, [])
+            for batch in source.deleted_row_batches:
+                for row in batch:
+                    sheet.delete_rows(row)
+                    del baseline[row - 1]
+            for row, values in enumerate(source.rows, 1):
+                old = baseline[row - 1] if row <= len(baseline) else ()
+                for col, value in enumerate(values, 1):
+                    previous = old[col - 1] if col <= len(old) else None
+                    if value in (None, "") and previous in (None, ""):
+                        continue
+                    changed = value != previous or type(value) is not type(previous)
+                    text_column = col in source.text_columns and isinstance(value, str)
+                    if not changed and not text_column:
+                        continue
+                    cell = sheet.cell(row, col)
+                    if isinstance(cell, MergedCell) or cell.data_type == "f":
+                        continue
+                    if changed:
+                        cell.value = value
+                        if isinstance(value, str):
+                            cell.data_type = "s"
+                    if text_column:
+                        cell.number_format = "@"
+
+        # 即使没有数据页，也需要一个可见工作表才能进行回读。
+        if "校验结果" not in book.sheetnames:
+            book.create_sheet("校验结果")
+        with TemporaryDirectory(prefix=".timeseries-", dir=path.parent) as directory:
+            staged = Path(directory) / path.name
+            book.save(staged)
+            saved = read_workbook(staged)
+            # openpyxl 清除公式缓存。沿用原快照中未被写入覆盖的公式值做校验，
+            # 与快速引擎保留原公式缓存的口径一致。
+            for name in saved.sheetnames:
+                if name not in ts.sheetnames:
+                    continue
+                for (row, col) in ts[name].formula_cells:
+                    if book[name].cell(row, col).data_type == "f":
+                        saved[name].cell(row, col, ts[name].cell(row, col).value)
+            yield saved
+
+            result = book["校验结果"]
+            for row in result.iter_rows():
+                for cell in row:
+                    if not isinstance(cell, MergedCell):
+                        cell.value = None
+            for row, values in enumerate(ts["校验结果"].rows, 1):
+                for col, value in enumerate(values, 1):
+                    cell = result.cell(row, col)
+                    cell.value = value
+                    if isinstance(value, str):
+                        cell.data_type = "s"
+            book.save(staged)
+            os.replace(_restore_timeseries_formula_caches(staged, ts, book), path)
+    except PermissionError as exc:
+        raise RuntimeError(f"时序工作簿被占用，请先关闭 Excel/WPS 中的 {path.name}") from exc
+    finally:
+        book.close()
+
+
 # ---------------------------------------------------------------- 国库链路
 def run_treasury(timeseries_path: Path, source_paths: List[Path],
-                 config_xlsx: Path) -> Dict[str, Any]:
+                 config_xlsx: Path, *, preserve_format: bool = False) -> Dict[str, Any]:
     """国库链路：归集写回 → 回读核对 → 时序总分/不应有数校验。"""
     cfg = load_config(config_xlsx)
     tol = cfg["tolerance"]
@@ -516,6 +666,7 @@ def run_treasury(timeseries_path: Path, source_paths: List[Path],
     # 其中的公式/命名区域/条件格式降级成静态值。
     ts = (read_workbook(ts_path, include_metadata=True)
           if ts_path.is_file() else FastWorkbook())
+    original_rows = _original_rows(ts, preserve_format)
 
     issues: List[List[Any]] = []
     logs: List[List[Any]] = []
@@ -602,22 +753,17 @@ def run_treasury(timeseries_path: Path, source_paths: List[Path],
     _normalize_code_column(ts)
     if "log" in ts.sheetnames:
         del ts["log"]
-    ts.save(ts_path)
-
-    # 先从磁盘重新读取实际保存结果，再做写入核对和总分校验。
-    saved_ts = read_workbook(ts_path)
-    try:
-        issues.extend(_verify_written_values(
-            saved_ts, expected_writes, tol, "国库校验", ts_path.name))
-        total_issues, stats["total_bad"], stats["wl_hit"] = _check_saved_totals(
-            saved_ts, base, regions, processed_periods, tol, wl,
-            "国库校验", ts_path.name)
-        issues.extend(total_issues)
-    finally:
-        saved_ts.close()
-
-    _write_result_sheet(ts, issues, "国库校验")
-    ts.save(ts_path)
+    with _stage_timeseries(ts, ts_path, original_rows) as saved_ts:
+        try:
+            issues.extend(_verify_written_values(
+                saved_ts, expected_writes, tol, "国库校验", ts_path.name))
+            total_issues, stats["total_bad"], stats["wl_hit"] = _check_saved_totals(
+                saved_ts, base, regions, processed_periods, tol, wl,
+                "国库校验", ts_path.name)
+            issues.extend(total_issues)
+        finally:
+            saved_ts.close()
+        _write_result_sheet(ts, issues, "国库校验")
     stats["write_checks"] = len(expected_writes)
     stats["write_mismatches"] = sum(
         1 for issue in issues if str(issue[4]).startswith("写入核对不符"))
@@ -694,7 +840,7 @@ def _save_xls_copy(src: Path, overrides: Dict[Tuple[int, int], Any]) -> Path:
 
 def run_accounting(timeseries_path: Path, source_paths: List[Path],
                    config_xlsx: Path, fee_path: Path,
-                   do_backfill: bool) -> Dict[str, Any]:
+                   do_backfill: bool, *, preserve_format: bool = False) -> Dict[str, Any]:
     """会计链路：费用及父项调整 → 写回 → 回读核对和时序总分校验。"""
     cfg = load_config(config_xlsx)
     tol = cfg["tolerance"]
@@ -710,6 +856,7 @@ def run_accounting(timeseries_path: Path, source_paths: List[Path],
     # 其中的公式/命名区域/条件格式降级成静态值。
     ts = (read_workbook(ts_path, include_metadata=True)
           if ts_path.is_file() else FastWorkbook())
+    original_rows = _original_rows(ts, preserve_format)
 
     issues: List[List[Any]] = []
     logs: List[List[Any]] = []
@@ -885,21 +1032,17 @@ def run_accounting(timeseries_path: Path, source_paths: List[Path],
     _normalize_code_column(ts)
     if "log" in ts.sheetnames:
         del ts["log"]
-    ts.save(ts_path)
-
-    saved_ts = read_workbook(ts_path)
-    try:
-        issues.extend(_verify_written_values(
-            saved_ts, expected_writes, tol, "会计校验", ts_path.name))
-        total_issues, stats["total_bad"], stats["wl_hit"] = _check_saved_totals(
-            saved_ts, base, regions, processed_periods, tol, wl,
-            "会计校验", ts_path.name, pre_adjust)
-        issues.extend(total_issues)
-    finally:
-        saved_ts.close()
-
-    _write_result_sheet(ts, issues, "会计校验")
-    ts.save(ts_path)
+    with _stage_timeseries(ts, ts_path, original_rows) as saved_ts:
+        try:
+            issues.extend(_verify_written_values(
+                saved_ts, expected_writes, tol, "会计校验", ts_path.name))
+            total_issues, stats["total_bad"], stats["wl_hit"] = _check_saved_totals(
+                saved_ts, base, regions, processed_periods, tol, wl,
+                "会计校验", ts_path.name, pre_adjust)
+            issues.extend(total_issues)
+        finally:
+            saved_ts.close()
+        _write_result_sheet(ts, issues, "会计校验")
     stats["write_checks"] = len(expected_writes)
     stats["write_mismatches"] = sum(
         1 for issue in issues if str(issue[4]).startswith("写入核对不符"))

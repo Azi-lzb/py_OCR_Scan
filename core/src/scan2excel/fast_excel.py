@@ -112,6 +112,7 @@ class FastWorksheet:
         self.state = state or ("visible" if visible else "hidden")
         self.formula_cells: Dict[Tuple[int, int], str] = {}
         self.conditional_formats: List[ConditionalFormat] = []
+        self.deleted_row_batches: List[List[int]] = []
         # 需要强制"文本"格式的列（1 基）；写盘时给整列挂 Excel 文本格式，
         # 用户后续手工输入的数字代码也不会被 Excel 转成数值。
         self.text_columns: set[int] = set()

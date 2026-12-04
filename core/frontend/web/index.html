@@ -880,6 +880,21 @@ try{(function(){var m=localStorage.getItem('uiTheme');if(m==='夜间'||m==='深�
         </div>
       </div>
       <div class="gen-card">
+        <div class="gen-card-title">时序写入</div>
+        <div class="gen-row">
+          <div class="gen-row-left">
+            <div class="gen-row-name">保存方式</div>
+            <div class="gen-row-desc">用于国库数据校验归集和会计数据补录校验。快速写入会重建时序簿；保留原格式会更新原簿，保留已有单元格的底色和样式。</div>
+          </div>
+          <div class="gen-row-right">
+            <select id="selTimeseriesWrite" class="gen-select">
+              <option value="fast">快速写入（默认）</option>
+              <option value="preserve">保留原格式（OpenPyXL）</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="gen-card">
         <div class="gen-card-title">文件对话框</div>
         <div class="gen-row">
           <div class="gen-row-left">
@@ -1107,6 +1122,16 @@ function syncNav(name){
       S = st; render();
       toast('文件对话框：' + selPk.value, 'ok');
     }).catch(function(e){ toast(e.message||String(e), 'err'); });
+  });
+  var selTimeseriesWrite = $("selTimeseriesWrite");
+  selTimeseriesWrite.addEventListener('change', function(){
+    api('set_timeseries_write_mode', selTimeseriesWrite.value).then(function(st){
+      S = st;
+      render();
+    }).catch(function(e){
+      selTimeseriesWrite.value = S.timeseries_write_mode || 'fast';
+      toast(e.message || String(e), 'err');
+    });
   });
   var selExcelBackend = document.getElementById('selExcelBackend');
   if(selExcelBackend) selExcelBackend.addEventListener('change', function(){
@@ -1394,6 +1419,9 @@ function syncEngineSetting(){
   var pk = $("selPicker");
   if(pk && document.activeElement !== pk)
     pk.value = S.file_picker_mode || "自动";
+  var timeseriesWrite = $("selTimeseriesWrite");
+  timeseriesWrite.value = S.timeseries_write_mode || "fast";
+  timeseriesWrite.disabled = !!(S.excel_io_busy || S.busy || S.dp_busy);
   var excelBackend = $("selExcelBackend");
   if(excelBackend){
     if(document.activeElement !== excelBackend)

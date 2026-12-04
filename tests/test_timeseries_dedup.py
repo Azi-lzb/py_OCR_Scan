@@ -9,9 +9,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "core" / "src"))
 
+from openpyxl import Workbook, load_workbook
+
 from scan2excel.fast_excel import FastWorkbook, FastWorksheet, read_workbook, write_workbook
 from scan2excel.timeseries import (_code_text, _merge_duplicate_rows, _normalize_code_column,
-                                   _snapshot, _write_back, load_config)
+                                   _snapshot, _write_back, load_config, run_accounting,
+                                   run_treasury)
 
 
 def _book(rows_by_sheet):
@@ -19,6 +22,75 @@ def _book(rows_by_sheet):
     for title, rows in rows_by_sheet.items():
         book.add_sheet(FastWorksheet(title, rows))
     return book
+
+
+def _check_write_mode_switch(root: Path) -> None:
+    region = "惠州市"
+    config = root / "missing-config.xlsx"
+    for runner in (run_treasury, run_accounting):
+        outcomes = {}
+        for modes in ((False, True), (True, False)):
+            workdir = root / f"{runner.__name__}-{modes[0]}"
+            workdir.mkdir()
+            target = workdir / "时序.xlsx"
+            book = Workbook()
+            sheet = book.active
+            sheet.title = region
+            sheet.append(["指标代码", "指标名称", "行次号", "2026.01", "2026.02"])
+            sheet.append([11001, "指标", 1, 100, None])
+            sheet.append(["11001.0", "重复指标", 1, None, 200])
+            sheet.append(["0011001", "带前导零的指标", 2, 50, None])
+            book.save(target)
+
+            for preserve, period, code, amount in zip(
+                    modes, ("2026.03", "2026.04"), ("11001.0", 11001), (300, 400)):
+                source = root / f"{period} {region}.xlsx"
+                book = Workbook()
+                book.active.append(["指标代码", "指标名称", "行序号", "余额"])
+                book.active.append([code, "指标", 1, amount])
+                book.save(source)
+
+                member_source = root / f"{period} 市本部.xlsx"
+                book = Workbook()
+                book.active.append(["指标代码", "指标名称", "行序号", "余额"])
+                book.active.append(["11001", "指标", 1, amount - 20])
+                book.save(member_source)
+
+                args = (None, False) if runner is run_accounting else ()
+                stats = runner(target, [source, member_source], config, *args,
+                               preserve_format=preserve)
+                assert (stats["write_checks"], stats["write_mismatches"]) == (2, 0), stats
+                assert stats["total_bad"] == 1, stats
+                saved = load_workbook(target)
+                try:
+                    sheet = saved[region]
+                    assert sheet.max_row == 3
+                    assert sheet["A2"].value == "11001" and sheet["A2"].data_type == "s"
+                    assert sheet["A3"].value == "0011001" and sheet["A3"].data_type == "s"
+                    assert sheet["D2"].value == 100 and sheet["E2"].value == 200
+                    assert sheet["F2"].value == 300
+                    if period == "2026.04":
+                        assert sheet["G2"].value == 400
+                    if preserve:
+                        assert sheet["A2"].number_format == sheet["A3"].number_format == "@"
+                    result = saved["校验结果"]
+                    assert result.max_row > 1
+                    # 第 13 列是执行时间，其他业务字段逐行比较。
+                    details = {
+                        name: list(saved[name].values)
+                        for name in (region, "市本部")
+                    }
+                    issues = list(result.iter_rows(max_col=12, values_only=True))
+                    counts = tuple(stats[name] for name in (
+                        "issues", "total_bad", "no_data_bad", "wl_hit",
+                        "write_checks", "write_mismatches"))
+                    outcome = (details, issues, counts)
+                    if period in outcomes:
+                        assert outcome == outcomes[period], (runner.__name__, period, outcome)
+                    else:
+                        outcomes[period] = outcome
+                finally:
+                    saved.close()
 
 
 def main() -> int:
@@ -121,6 +193,8 @@ def main() -> int:
                           ("11600.0", "11600"), (" 11600 ", "11600"),
                           (None, ""), ("1123P", "1123P")):
             assert _code_text(raw) == want, (raw, _code_text(raw))
+
+        _check_write_mode_switch(root)
 
     print("test_timeseries_dedup OK")
     return 0

@@ -175,6 +175,8 @@ class WebApi:
             except (ImportError, ValueError):
                 set_backend_mode("compat")
         self.state["excel_io_backend"] = get_backend_mode()
+        saved_write = self._load_last_paths().get("timeseries_write_mode")
+        self.state["timeseries_write_mode"] = "preserve" if saved_write == "preserve" else "fast"
         self._load_templates()
         from .fast_excel import consume_fallback_events
         for note in consume_fallback_events():
@@ -1578,6 +1580,7 @@ class WebApi:
         data = {
             "ocr_workers": self.state.get("ocr_workers", 0),
             "excel_io_backend": self.state.get("excel_io_backend", "auto"),
+            "timeseries_write_mode": self.state["timeseries_write_mode"],
             "dp_mode": self.state.get("dp_mode"),
             "宽表汇总": {"source": self.state["dp"].get("source", "")},
             "国库数据校验归集": dict(self.state.get("ts") or {}),
@@ -1751,7 +1754,9 @@ class WebApi:
         cfg = self._config_xlsx
         if not cfg.is_file():
             raise RuntimeError(f"未找到规则配置：{cfg}")
-        res = run_treasury(Path(tp), sources, cfg)
+        res = run_treasury(
+            Path(tp), sources, cfg,
+            preserve_format=self.state["timeseries_write_mode"] == "preserve")
         self._save_last_paths()
         self._log(f"国库归集校验完成：{res['files']} 个源文件，写入 {res['cells']} 格，"
                   f"回读核对 {res.get('write_checks', 0)} 格、不符 "
@@ -1782,7 +1787,9 @@ class WebApi:
     def _ac_run_inner(self, do_backfill: bool) -> Dict[str, Any]:
         from .timeseries import run_accounting
         tp, fee, sources, cfg = self._ac_inputs()
-        res = run_accounting(tp, sources, cfg, fee, do_backfill=do_backfill)
+        res = run_accounting(
+            tp, sources, cfg, fee, do_backfill=do_backfill,
+            preserve_format=self.state["timeseries_write_mode"] == "preserve")
         self._save_last_paths()
         self._log(f"会计归集校验完成：{res['files']} 个源文件，写入 {res['cells']} 格，"
                   f"回读核对 {res.get('write_checks', 0)} 格、不符 "
@@ -1858,7 +1865,9 @@ class WebApi:
                 else:
                     self._log(f"会计补录：{len(pending)} 个惠州市文件可补录，恒等式核对通过，待确认")
                 return {"ok": True, "needs_confirm": True, "preview": preview}
-            res = run_accounting(tp, sources, cfg, fee, do_backfill=False)
+            res = run_accounting(
+                tp, sources, cfg, fee, do_backfill=False,
+                preserve_format=self.state["timeseries_write_mode"] == "preserve")
             return {"ok": True, **res}
         finally:
             self._dp_busy = False
@@ -1990,6 +1999,16 @@ class WebApi:
                 mode = "浏览器内置"
             self.state["file_picker_mode"] = mode
             self._log("文件对话框模式：" + mode)
+        return self.state
+
+    def set_timeseries_write_mode(self, mode: str) -> Dict[str, Any]:
+        if mode not in ("fast", "preserve"):
+            raise ValueError("未知时序写入模式")
+        with self._excel_io_guard:
+            if self._excel_io_active or self.state.get("busy") or getattr(self, "_dp_busy", False):
+                raise RuntimeError("请等当前任务完成后再切换时序写入模式")
+            self.state["timeseries_write_mode"] = mode
+            self._save_last_paths()
         return self.state
 
     def set_excel_io_backend(self, mode: str) -> Dict[str, Any]:
