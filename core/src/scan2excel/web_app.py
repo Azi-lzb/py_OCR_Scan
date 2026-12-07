@@ -177,6 +177,10 @@ class WebApi:
         self.state["excel_io_backend"] = get_backend_mode()
         saved_write = self._load_last_paths().get("timeseries_write_mode")
         self.state["timeseries_write_mode"] = "preserve" if saved_write == "preserve" else "fast"
+        enabled = self._load_last_paths().get("carryover_other_regions") is True
+        self.state["carryover_other_regions"] = enabled
+        self.state["carryover_regions"] = self._carryover_regions(enabled)
+
         self._load_templates()
         from .fast_excel import consume_fallback_events
         for note in consume_fallback_events():
@@ -426,10 +430,49 @@ class WebApi:
             book.close()
         return str(path)
 
+    def _carryover_regions(self, enabled: bool) -> List[str]:
+        if not enabled:
+            return ["惠州市"]
+        from .timeseries import load_config
+
+        cfg = load_config(self._config_xlsx)
+        return list(dict.fromkeys(["惠州市"] + [item["name"] for item in cfg["regions"]]))
+
+    def set_carryover_other_regions(self, enabled: bool) -> Dict[str, Any]:
+        if type(enabled) is not bool:
+            raise ValueError("结转地区设置必须为开或关")
+        with self._excel_io_guard:
+            if self._excel_io_active:
+                raise RuntimeError("请等当前 Excel 操作完成后再切换结转地区")
+            regions = self._carryover_regions(enabled)
+            self.state["carryover_other_regions"] = enabled
+            self.state["carryover_regions"] = regions
+            self._save_last_paths()
+        return self.state
+
+    def carryover_pick_sources(self, paths: Optional[List[str]] = None) -> Dict[str, Any]:
+        mode = self.state.get("dp_mode")
+        if mode not in ("国库结转还原", "会计结转还原"):
+            raise ValueError("请先选择结转处理类型")
+        if paths is None:
+            picker = self._picker_mode()
+            if picker == "系统原生" and self._window is not None:
+                paths = _sta_open_dialog(("Excel 数据文件 (*.xls;*.xlsx;*.xlsm)",), allow_multiple=True)
+            elif picker == "Tk 对话框" or (picker != "浏览器内置" and self._window is None):
+                paths = _tk_open_data(multi=True)
+            else:
+                return self.state
+        selected = list(dict.fromkeys(str(path) for path in paths or [] if str(path).strip()))
+        if selected:
+            key = "accounting_carryover" if mode == "会计结转还原" else "treasury_carryover"
+            self.state["dp"][key] = selected
+            self._save_last_paths()
+        return self.state
+
     @_excel_io_operation
     def carryover_run(self, year: int, region: str, confirmation: str = "",
                       profit_choice: str = "") -> Dict[str, Any]:
-        from .timeseries import carryover_to_timeseries
+        from .timeseries import carryover_batch
 
         mode = self.state.get("dp_mode")
         if mode not in ("国库结转还原", "会计结转还原"):
@@ -441,9 +484,11 @@ class WebApi:
         profit = self.state["dp"].get("accounting_profit") if accounting else None
         if not source or not target or (accounting and not profit):
             raise ValueError("请先选择源表、时序表，以及会计所需的损益表")
-        report = carryover_to_timeseries(Path(source), Path(target), int(year), region.strip(),
-                                         self._config_xlsx, Path(profit) if profit else None,
-                                         confirmation, str(profit_choice).strip())
+        region = region.strip()
+        sources = source if isinstance(source, list) else [source]
+        report = carryover_batch([Path(path) for path in sources], Path(target), int(year), region,
+                                 self._config_xlsx, Path(profit) if profit else None,
+                                 self.state["carryover_regions"], confirmation, str(profit_choice).strip())
         if report.get("written"):
             self._log(f"{mode}：已写入 {region} 的 {report['closing']}、{report['opening']}")
         return report
@@ -1692,6 +1737,7 @@ class WebApi:
             "ocr_workers": self.state.get("ocr_workers", 0),
             "excel_io_backend": self.state.get("excel_io_backend", "auto"),
             "timeseries_write_mode": self.state["timeseries_write_mode"],
+            "carryover_other_regions": self.state["carryover_other_regions"],
             "dp_mode": self.state.get("dp_mode"),
             "宽表汇总": {"source": self.state["dp"].get("source", "")},
             "国库结转还原": {
@@ -1735,12 +1781,18 @@ class WebApi:
         if isinstance(carryover, str):
             carryover = {"treasury_carryover": carryover}
         for key in ("treasury_carryover", "treasury_carryover_ts"):
-            if alive(carryover.get(key)):
-                self.state["dp"][key] = carryover[key]
+            value = carryover.get(key)
+            if isinstance(value, list) and key == "treasury_carryover":
+                self.state["dp"][key] = [path for path in value if alive(path)]
+            elif alive(value):
+                self.state["dp"][key] = value
         accounting = data.get("会计结转还原") or {}
         for key in ("accounting_carryover", "accounting_carryover_ts", "accounting_profit"):
-            if alive(accounting.get(key)):
-                self.state["dp"][key] = accounting[key]
+            value = accounting.get(key)
+            if isinstance(value, list) and key == "accounting_carryover":
+                self.state["dp"][key] = [path for path in value if alive(path)]
+            elif alive(value):
+                self.state["dp"][key] = value
 
         ts = data.get("国库数据校验归集") or {}
         if alive(ts.get("timeseries")):

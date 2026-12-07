@@ -25,7 +25,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .fast_excel import FastWorkbook, FastWorksheet, read_workbook
+from .fast_excel import TIMESERIES_CHANGE_FILL, FastWorkbook, FastWorksheet, read_workbook
 
 # ---------------------------------------------------------------- 配色（VBA 同款 RGB）
 _RESULT_HEADERS = ["月份", "区域/来源", "指标代码", "指标名称", "异常说明",
@@ -91,6 +91,7 @@ def load_config(config_xlsx: Path) -> Dict[str, Any]:
         "backfill_map": [("11367", "512", 7), ("11368", "513", 7), ("11369", "514", 7),
                          ("11370", "515", 7), ("11631", "502", 8)],
         "whitelist": {"国库": set(), "会计": set()},
+        "carryover_whitelist": {"国库": set(), "会计": set()},
     }
     if not Path(config_xlsx).is_file():
         return cfg
@@ -151,6 +152,14 @@ def load_config(config_xlsx: Path) -> Dict[str, Any]:
                     v = _code_text(ws.cell(r, col).value)
                     if v:
                         cfg["whitelist"][key].add(v)
+            for col in range(1, ws.max_column + 1):
+                header = _cell_text(ws.cell(1, col).value)
+                if header not in ("国库结转还原白名单", "会计结转还原白名单"):
+                    continue
+                for row in range(2, ws.max_row + 1):
+                    code = _code_text(ws.cell(row, col).value)
+                    if code:
+                        cfg["carryover_whitelist"][header[:2]].add(code)
     finally:
         wb.close()
     return cfg
@@ -218,6 +227,7 @@ def _sort_fast_period_columns(book: FastWorkbook) -> None:
                 row.extend([None] * (width - len(row)))
             for src, dest in moves.items():
                 row[dest - 1] = old[src - 1] if src <= len(old) else None
+        sheet.yellow_cells = {(row, moves.get(col, col)) for row, col in sheet.yellow_cells}
 
 
 def _sort_openpyxl_period_columns(book: FastWorkbook, sheet, source: FastWorksheet) -> None:
@@ -630,24 +640,52 @@ def _restore_carryover(path: Path, balances: Dict[str, Decimal],
         book.close()
 
 
+def _carryover_source_rows(path: Path) -> dict:
+    book = read_workbook(path)
+    try:
+        if not book.worksheets:
+            raise ValueError(f"源表没有工作表：{path.name}")
+        rows = {}
+        for raw_code, name, rowidx, raw in book.worksheets[0].iter_rows(
+                min_row=2, max_col=4, values_only=True):
+            code = _code_text(raw_code)
+            if not code:
+                continue
+            if code in rows:
+                raise ValueError(f"{path.name} 指标代码重复：{code}")
+            value = None if not _cell_text(raw) else _carryover_amount(raw, f"{path.name} 指标 {code}")
+            rows[code] = name, rowidx, value
+        if not rows:
+            raise ValueError(f"源表没有指标数据：{path.name}")
+        return rows
+    finally:
+        book.close()
+
+
 def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
                             config: Path, profit: Optional[Path] = None,
-                            confirmation: str = "", profit_choice: str = "") -> Dict[str, Any]:
+                            confirmation: str = "", profit_choice: str = "", *,
+                            passthrough: bool = False, business: str = "",
+                            companions: Optional[Dict[str, Path]] = None) -> Dict[str, Any]:
     """预览两个期间的快照，持有同一版本的确认标识后才写入。"""
     from openpyxl import Workbook, load_workbook
+    from openpyxl.styles import PatternFill
 
     if not 1900 <= year < 9999 or not region.strip():
         raise ValueError("请选择有效的结转年度和地区")
     if target.suffix.lower() not in (".xlsx", ".xlsm"):
         raise ValueError("时序表须为 .xlsx 或 .xlsm")
-    if profit is not None and region != load_config(config)["base_region"]:
-        raise ValueError("会计结转还原只处理配置中的市级基准地区")
-    files = [source, target] + ([profit, config] if profit is not None else [])
+    companions = companions or {}
+    files = [source, target, *companions.values()]
+    if profit is not None:
+        files.append(profit)
+    if config.is_file():
+        files.append(config)
     if len({path.resolve() for path in files}) != len(files):
         raise ValueError("源表、时序表、损益表和配置表须为不同文件")
 
     def revision() -> str:
-        digest = sha256(repr((year, region, profit_choice)).encode("utf-8"))
+        digest = sha256(repr((year, region, profit_choice, tuple(companions))).encode("utf-8"))
         for path in files:
             digest.update(str(path.resolve()).encode("utf-8"))
             try:
@@ -662,13 +700,8 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
     if confirmation and confirmation != token:
         raise ValueError("输入或时序表已变化，请重新预览后再写入")
     november, december, opening = f"{year}.11", f"{year}.12", f"{year + 1}.01.01"
-    source_book = read_workbook(source)
-    try:
-        if not source_book.worksheets:
-            raise ValueError("源表没有工作表")
-        raw_rows = list(source_book.worksheets[0].iter_rows(min_row=2, max_col=4, values_only=True))
-    finally:
-        source_book.close()
+    source_rows = _carryover_source_rows(source)
+    companion_rows = {name: _carryover_source_rows(path) for name, path in companions.items()}
     histories = read_workbook(target, include_metadata=True)
     try:
         if region not in histories.sheetnames:
@@ -681,7 +714,7 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
                 if period in periods:
                     raise ValueError(f"{region} 存在重复的期间列：{period}")
                 periods[period] = col
-        if november not in periods:
+        if november not in periods and not passthrough:
             raise ValueError(f"{region} 时序表缺少 {november} 列")
 
         history = {}
@@ -698,18 +731,6 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
             row = history.get(code, (0, []))[1]
             return row[col - 1] if col and col <= len(row) else None
 
-        source_rows = {}
-        for raw_code, name, rowidx, raw in raw_rows:
-            code = _code_text(raw_code)
-            if not code:
-                continue
-            if code in source_rows:
-                raise ValueError(f"源表指标代码重复：{code}")
-            balance = None if _cell_text(raw) == "" else _carryover_amount(raw, f"源表指标 {code}")
-            source_rows[code] = (name, rowidx, balance)
-        if not source_rows:
-            raise ValueError("源表没有指标数据")
-
         closing_profit = Decimal(0)
         if profit is not None:
             raw_profit = existing(_ACCOUNTING_PROFIT_CODE, november)
@@ -721,27 +742,30 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
                             "previous_profit": "" if prior_profit is None else str(prior_profit)}
                 closing_profit = _carryover_amount(profit_choice, "12 月末本年利润")
 
-        with TemporaryDirectory(prefix="carryover-preview-") as directory:
-            temp = Path(directory) / "source.xlsx"
-            working = Workbook()
-            working.active.append(["指标代码", "指标名称", "行序号", "1 月 1 日", "11 月 30 日"])
-            for code, (name, rowidx, balance) in source_rows.items():
-                previous = existing(code, november)
-                # 原报表只对无余额的单元格留空，结转计算按零处理。
-                if code in _TREASURY_CARRYOVER_PAIRS:
-                    if code not in history:
-                        raise ValueError(f"{november} 时序表缺少结转指标 {code}")
-                    previous = 0 if _cell_text(previous) == "" else previous
-                    balance = 0 if balance is None else balance
-                working.active.append([code, name, rowidx, balance, previous])
-            working.save(temp)
-            working.close()
-            report = (restore_accounting_carryover(temp, profit, config, preview=True,
-                                                       closing_profit=closing_profit)
-                      if profit is not None else _restore_carryover(temp, {}, preview=True))
+        if passthrough:
+            report = {"rows": [], "checks": [], "opening_checks": [], "recalculated": []}
+        else:
+            with TemporaryDirectory(prefix="carryover-preview-") as directory:
+                temp = Path(directory) / "source.xlsx"
+                working = Workbook()
+                working.active.append(["指标代码", "指标名称", "行序号", "1 月 1 日", "11 月 30 日"])
+                for code, (name, rowidx, balance) in source_rows.items():
+                    previous = existing(code, november)
+                    # 原报表只对无余额的单元格留空，结转计算按零处理。
+                    if code in _TREASURY_CARRYOVER_PAIRS:
+                        if code not in history:
+                            raise ValueError(f"{november} 时序表缺少结转指标 {code}")
+                        previous = 0 if _cell_text(previous) == "" else previous
+                        balance = 0 if balance is None else balance
+                    working.active.append([code, name, rowidx, balance, previous])
+                working.save(temp)
+                working.close()
+                report = (restore_accounting_carryover(temp, profit, config, preview=True,
+                                                           closing_profit=closing_profit)
+                          if profit is not None else _restore_carryover(temp, {}, preview=True))
 
         indicators = []
-        for code in _TREASURY_CARRYOVER_PAIRS:
+        for code in (() if passthrough else _TREASURY_CARRYOVER_PAIRS):
             current = source_rows[code][2] or Decimal(0)
             previous = existing(code, november)
             prior = (_carryover_amount(previous, f"{november} 指标 {code}")
@@ -757,6 +781,9 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
         report["carryover_indicators"] = indicators
 
         restored = {item["code"]: Decimal(item["value"]) for item in report["rows"]}
+        highlighted = {code for code, balance in restored.items()
+                       if not _within_cent(balance - (source_rows[code][2] or Decimal(0)))}
+
         overwrite = []
         for code, (_, _, balance) in source_rows.items():
             for period, new_value in ((december, restored.get(code, balance)), (opening, balance)):
@@ -769,9 +796,14 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
             name, _, balance = source_rows[item["code"]]
             item["name"] = _cell_text(name)
             item["opening"] = "" if balance is None else str(balance)
+            item["highlighted"] = item["code"] in highlighted
+        report["regional_totals"] = _carryover_regional_totals(
+            histories, region, source_rows, restored, december, opening, periods,
+            load_config(config), business or ("会计" if profit is not None else "国库"), target.name,
+            companion_rows)
         report.update(path=str(target), region=region, previous=november, closing=december,
                       opening=opening, count=len(source_rows), overwrite=overwrite,
-                      confirmation=token, written=False)
+                      confirmation=token, written=False, highlighted=len(highlighted))
         if not confirmation:
             return report
 
@@ -789,6 +821,7 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
                 period = _header_period(header.value)
                 if re.fullmatch(r"\d{4}\.01(?:\.01)?", period):
                     header.value = _period_label(period)
+            change_fill = PatternFill("solid", fgColor="FF" + TIMESERIES_CHANGE_FILL)
             for code, (name, rowidx, balance) in source_rows.items():
                 if code in history:
                     row = history[code][0]
@@ -802,6 +835,8 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
                     if cell.data_type == "f":
                         raise ValueError(f"时序目标单元格 {cell.coordinate} 包含公式，无法覆盖")
                     cell.value = value
+                    if col == closing_col and code in highlighted:
+                        cell.fill = change_fill
 
             _sort_openpyxl_period_columns(histories, sheet, ws)
             with TemporaryDirectory(prefix=".carryover-", dir=target.parent) as directory:
@@ -818,6 +853,54 @@ def carryover_to_timeseries(source: Path, target: Path, year: int, region: str,
             book.close()
     finally:
         histories.close()
+
+
+def carryover_batch(sources: Sequence[Path], target: Path, year: int, selected_region: str,
+                    config: Path, profit: Optional[Path], allowed_regions: Sequence[str],
+                    confirmation: str = "", profit_choice: str = "") -> Dict[str, Any]:
+    """多选时只写市级，县区文件提供总分校验所需的同期原数。"""
+    cfg = load_config(config)
+    base = cfg["base_region"]
+    matched = {}
+    aliases = [(str(item[key]), item["name"]) for item in cfg["regions"] for key in ("name", "kw")
+               if item.get(key)]
+    for source in sources:
+        candidates = [(len(alias), region) for alias, region in aliases if alias in source.stem]
+        if candidates:
+            longest = max(length for length, _ in candidates)
+            best = {region for length, region in candidates if length == longest}
+            if len(best) != 1:
+                raise ValueError(f"文件名匹配到多个地区：{source.name}")
+            region = best.pop()
+            if len(sources) == 1 and region != selected_region:
+                raise ValueError(f"{source.name} 匹配到 {region}，与所选地区 {selected_region} 不一致")
+        elif len(sources) == 1:
+            region = selected_region
+        else:
+            raise ValueError(f"文件名未识别出地区：{source.name}。批量选择时请在文件名中包含地区名称。")
+        if region in matched:
+            raise ValueError(f"{region} 选择了多份源数据")
+        matched[region] = source
+    if not matched:
+        raise ValueError("请至少选择一份结转源数据")
+    if len(matched) > 1:
+        if base not in matched:
+            raise ValueError(f"多选时请同时选择市级结转源表（{base}）；其他地区只参加校验")
+        region = base
+    else:
+        region = next(iter(matched))
+        if region not in allowed_regions:
+            raise ValueError(f"{region} 未开放单独写入，请先在设置中启用其他地区")
+    source = matched[region]
+    companions = {name: path for name, path in matched.items() if name != region}
+    report = carryover_to_timeseries(
+        source, target, year, region, config, profit if region == base else None,
+        confirmation, profit_choice, passthrough=profit is not None and region != base,
+        business="会计" if profit is not None else "国库", companions=companions)
+    if not report.get("requires_profit_choice"):
+        report["sources"] = [{"region": name, "name": file.name, "validation_only": name != region}
+                             for name, file in matched.items()]
+    return report
 
 
 # ---------------------------------------------------------------- 内存快照模型
@@ -890,6 +973,9 @@ def _write_back(ts: FastWorkbook, region: str,
     if warnings is None:
         warnings = []
     ws = ts[region] if region in ts.sheetnames else ts.create_sheet(region)
+    if all(ws.cell(1, col).value in (None, "") for col in (1, 2, 3)):
+        for col, label in enumerate(("指标代码", "指标名称", "行次号"), 1):
+            ws.cell(1, col).value = label
     ws.text_columns.add(1)   # 指标代码列：整列文本格式，补录后不再变数值
     drop = {r for ind in model.values() for r in ind.get("dups", [])}
     if drop and ws.formula_cells:
@@ -913,6 +999,7 @@ def _write_back(ts: FastWorkbook, region: str,
             renumber[old_row] = len(kept) + 1
             kept.append(values)
         ws.rows = kept
+        ws.yellow_cells = {(renumber[row], col) for row, col in ws.yellow_cells if row in renumber}
         # 公式单元格按 (行, 列) 存，删行后必须跟着重映射，否则公式会写到错行。
         ws.formula_cells = {
             (renumber[row], col): formula
@@ -1150,6 +1237,61 @@ def _check_saved_totals(wb: FastWorkbook, base: str, regions: List[Dict[str, Any
     return issues, len(issues), whitelist_hits
 
 
+def _carryover_regional_totals(histories: FastWorkbook, region: str, source_rows: dict,
+                               restored: dict, closing: str, opening: str, periods: dict,
+                               cfg: dict, business: str, filename: str,
+                               companions: dict) -> List[Dict[str, Any]]:
+    """用即将写入的数据预演月报同口径的市县总分校验。"""
+    projected = FastWorkbook()
+    for sheet in histories.worksheets:
+        if sheet.title not in companions:
+            projected.add_sheet(FastWorksheet(sheet.title, sheet.rows) if sheet.title == region else sheet)
+    for name, records in companions.items():
+        rows = [["指标代码", "指标名称", "行次号", closing, opening]]
+        rows.extend([code, label, sequence, value, value]
+                    for code, (label, sequence, value) in records.items())
+        projected.add_sheet(FastWorksheet(name, rows))
+    sheet = projected[region]
+    indexes = {_code_text(row[0]): index for index, row in enumerate(sheet.rows[1:], 2) if row}
+    for period in (closing, opening):
+        col = periods.get(period) or sheet.max_column + 1
+        sheet.cell(1, col, period)
+        for code, (name, sequence, original) in source_rows.items():
+            if code not in indexes:
+                row = sheet.max_row + 1
+                indexes[code] = row
+                sheet.cell(row, 1, code)
+                sheet.cell(row, 2, name)
+                sheet.cell(row, 3, sequence)
+            value = restored.get(code, original) if period == closing else original
+            sheet.cell(indexes[code], col).value = value
+
+    base = cfg["base_region"]
+    members = [item["name"] for item in cfg["regions"] if item["name"] != base]
+    available = {}
+    for name in dict.fromkeys([base] + members):
+        if name not in projected.sheetnames:
+            available[name] = set()
+            continue
+        cols, codes = _snapshot(projected[name])
+        populated = {col for item in codes.values() for col in item["vals"]}
+        available[name] = {period for col, period in cols.items() if col in populated}
+
+    results = []
+    for period in (closing, opening):
+        missing = [name for name in available if period not in available[name]]
+        if missing or not members:
+            results.append({"period": period, "checked": False, "missing": missing})
+            continue
+        issues, count, whitelist_hits = _check_saved_totals(
+            projected, base, cfg["regions"], {period}, cfg["tolerance"],
+            cfg["whitelist"][business] | cfg["carryover_whitelist"][business],
+            business + "结转", filename)
+        results.append({"period": period, "checked": True, "missing": [], "count": count,
+                        "whitelist_hits": whitelist_hits, "rows": _issue_rows(issues, set())})
+    return results
+
+
 def _original_rows(ts: FastWorkbook, preserve_format: bool):
     if preserve_format:
         return {sheet: [row[:] for row in ts[sheet].rows] for sheet in ts.sheetnames}
@@ -1222,6 +1364,7 @@ def _stage_timeseries(ts: FastWorkbook, path: Path, original_rows):
 
     from openpyxl import Workbook, load_workbook
     from openpyxl.cell.cell import MergedCell
+    from openpyxl.styles import PatternFill
 
     path.parent.mkdir(parents=True, exist_ok=True)
     existed = path.is_file()
@@ -1263,9 +1406,15 @@ def _stage_timeseries(ts: FastWorkbook, path: Path, original_rows):
                     if text_column:
                         cell.number_format = "@"
 
+        change_fill = PatternFill("solid", fgColor="FF" + TIMESERIES_CHANGE_FILL)
         for source in ts.worksheets:
-            if source.hide_zero_values and source.title in book.sheetnames:
-                _sort_openpyxl_period_columns(ts, book[source.title], source)
+            if source.title not in book.sheetnames:
+                continue
+            sheet = book[source.title]
+            for row, col in source.yellow_cells:
+                sheet.cell(row, col).fill = change_fill
+            if source.hide_zero_values:
+                _sort_openpyxl_period_columns(ts, sheet, source)
 
         # 即使没有数据页，也需要一个可见工作表才能进行回读。
         if "校验结果" not in book.sheetnames:
@@ -1680,6 +1829,18 @@ def run_accounting(timeseries_path: Path, source_paths: List[Path],
                     warnings)
     stats["dedup_sheets"] = _merge_duplicate_rows(ts, models, warnings)
     stats["dedup_warnings"] = warnings
+    tracked_codes = fee_codes | set(parents)
+    marked_codes = 0
+    for region in cfg["backfill_regions"]:
+        if region not in models:
+            continue
+        ws = ts[region]
+        _, codes = _snapshot(ws)
+        for code in tracked_codes & codes.keys():
+            row = codes[code]["row"]
+            ws.yellow_cells.update(((row, 1), (row, 2)))
+            marked_codes += 1
+    stats["highlighted"] = marked_codes
     _normalize_code_column(ts)
     if "log" in ts.sheetnames:
         del ts["log"]

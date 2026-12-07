@@ -101,6 +101,9 @@ class FastCell:
         self._sheet._set(self._row, self._column, value)
 
 
+TIMESERIES_CHANGE_FILL = "FFFF00"
+
+
 class FastWorksheet:
     def __init__(self, title: str, rows: Optional[Sequence[Sequence[Any]]] = None,
                  merged_ranges: Iterable[CellRange] = (), visible: bool = True,
@@ -114,6 +117,7 @@ class FastWorksheet:
         self.conditional_formats: List[ConditionalFormat] = []
         self.deleted_row_batches: List[List[int]] = []
         self.hide_zero_values = False
+        self.yellow_cells: set[Tuple[int, int]] = set()
         # 需要强制"文本"格式的列（1 基）；写盘时给整列挂 Excel 文本格式，
         # 用户后续手工输入的数字代码也不会被 Excel 转成数值。
         self.text_columns: set[int] = set()
@@ -216,6 +220,22 @@ def _ooxml_metadata(path: Path) -> Tuple[Dict[str, dict], List[DefinedName]]:
     try:
         with zipfile.ZipFile(path) as archive:
             workbook_root = ET.fromstring(archive.read("xl/workbook.xml"))
+            yellow_styles = set()
+            if "xl/styles.xml" in archive.namelist():
+                styles = ET.fromstring(archive.read("xl/styles.xml"))
+                fills = styles.findall(f"{{{_MAIN_NS}}}fills/{{{_MAIN_NS}}}fill")
+                yellow_ids = set()
+                for index, fill in enumerate(fills):
+                    pattern = fill.find(f"{{{_MAIN_NS}}}patternFill")
+                    if pattern is None or pattern.get("patternType") != "solid":
+                        continue
+                    color = pattern.find(f"{{{_MAIN_NS}}}fgColor")
+                    if color is not None and color.get("rgb", "")[-6:].upper() == TIMESERIES_CHANGE_FILL:
+                        yellow_ids.add(str(index))
+                for index, style in enumerate(styles.findall(f"{{{_MAIN_NS}}}cellXfs/{{{_MAIN_NS}}}xf")):
+                    if style.get("fillId") in yellow_ids:
+                        yellow_styles.add(str(index))
+
             rel_root = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
             rels = {item.attrib["Id"]: item.attrib["Target"]
                     for item in rel_root.findall(f"{{{_PKG_REL_NS}}}Relationship")}
@@ -233,7 +253,7 @@ def _ooxml_metadata(path: Path) -> Tuple[Dict[str, dict], List[DefinedName]]:
                 sheet_paths[name] = target
                 sheet_meta[name] = {"path": target, "state": state,
                                     "index": index, "formulas": {},
-                                    "conditional_formats": []}
+                                    "conditional_formats": [], "yellow_cells": set()}
 
             defined = workbook_root.find(f"{{{_MAIN_NS}}}definedNames")
             if defined is not None:
@@ -253,10 +273,15 @@ def _ooxml_metadata(path: Path) -> Tuple[Dict[str, dict], List[DefinedName]]:
                 deferred_shared: List[Tuple[Tuple[int, int], str]] = []
                 for cell in root.findall(f".//{{{_MAIN_NS}}}c"):
                     formula = cell.find(f"{{{_MAIN_NS}}}f")
-                    if formula is None:
+                    yellow = cell.get("s") in yellow_styles
+                    if formula is None and not yellow:
                         continue
                     coord = _a1_to_rc(cell.attrib.get("r", ""))
                     if coord is None:
+                        continue
+                    if yellow:
+                        metadata["yellow_cells"].add(coord)
+                    if formula is None:
                         continue
                     text = (formula.text or "").strip()
                     if formula.attrib.get("t") == "shared":
@@ -362,6 +387,7 @@ def _read_fast(path: Path, include_metadata: bool) -> FastWorkbook:
             sheet = FastWorksheet(name, rows, merges, state == "visible", state)
             sheet.formula_cells = metadata.get("formulas", {})
             sheet.conditional_formats = metadata.get("conditional_formats", [])
+            sheet.yellow_cells = metadata.get("yellow_cells", set())
             for row, column in sheet.formula_cells:
                 sheet._set(row, column, sheet._get(row, column))
             result.add_sheet(sheet)
@@ -434,6 +460,10 @@ def _read_compat(path: Path, include_metadata: bool) -> FastWorkbook:
                 values = []
                 for col_index, old_cell in enumerate(old_row, start=1):
                     value = old_cell.value
+                    if include_metadata and old_cell.fill.patternType == "solid":
+                        color = old_cell.fill.fgColor
+                        if color.type == "rgb" and color.rgb[-6:].upper() == TIMESERIES_CHANGE_FILL:
+                            sheet.yellow_cells.add((row_index, col_index))
                     values.append(value)
                     if isinstance(value, str) and value.startswith("="):
                         sheet.formula_cells[(row_index, col_index)] = value
@@ -508,6 +538,9 @@ def _write_xlsxwriter(path: Path, workbook: FastWorkbook) -> None:
          "default_date_format": "yyyy-mm-dd"},
     )
     try:
+        yellow = writer.add_format({"bg_color": "#" + TIMESERIES_CHANGE_FILL})
+        yellow_text = writer.add_format({"bg_color": "#" + TIMESERIES_CHANGE_FILL, "num_format": "@"})
+        yellow_date = writer.add_format({"bg_color": "#" + TIMESERIES_CHANGE_FILL, "num_format": "yyyy-mm-dd"})
         sheets = workbook.worksheets or [FastWorksheet("Sheet1")]
         for data in sheets:
             ws = writer.add_worksheet(data.title)
@@ -537,32 +570,36 @@ def _write_xlsxwriter(path: Path, workbook: FastWorkbook) -> None:
                 for c, value in enumerate(row):
                     if (r, c) in merged_cells:
                         continue
+                    fill = None
+                    if (r + 1, c + 1) in data.yellow_cells:
+                        fill = yellow_text if c + 1 in data.text_columns else yellow
                     formula = data.formula_cells.get((r + 1, c + 1))
                     if formula:
                         # 带上读到的缓存值，否则 XlsxWriter 默认写 0，外部工具
                         # （calamine 等）按缓存读取主表会看到一片 0。
                         if isinstance(value, bool):
-                            ws.write_formula(r, c, formula, None, value)
+                            ws.write_formula(r, c, formula, fill, value)
                         elif isinstance(value, (int, float)):
-                            ws.write_formula(r, c, formula, None, value)
+                            ws.write_formula(r, c, formula, fill, value)
                         elif isinstance(value, str) and value:
-                            ws.write_formula(r, c, formula, None, value)
+                            ws.write_formula(r, c, formula, fill, value)
                         else:
-                            ws.write_formula(r, c, formula)
+                            ws.write_formula(r, c, formula, fill)
                     elif value is None or value == "":
-                        continue
+                        if fill:
+                            ws.write_blank(r, c, None, fill)
                     elif isinstance(value, datetime):
-                        ws.write_datetime(r, c, value)
+                        ws.write_datetime(r, c, value, yellow_date if fill else None)
                     elif isinstance(value, date):
-                        ws.write_datetime(r, c, datetime.combine(value, datetime.min.time()))
+                        ws.write_datetime(r, c, datetime.combine(value, datetime.min.time()), yellow_date if fill else None)
                     elif isinstance(value, bool):
-                        ws.write_boolean(r, c, value)
+                        ws.write_boolean(r, c, value, fill)
                     elif isinstance(value, (int, float)):
-                        ws.write_number(r, c, value)
+                        ws.write_number(r, c, value, fill)
                     elif isinstance(value, str):
-                        ws.write_string(r, c, value)
+                        ws.write_string(r, c, value, fill)
                     else:
-                        ws.write_string(r, c, str(value))
+                        ws.write_string(r, c, str(value), fill)
 
             for rule in data.conditional_formats:
                 if rule.kind != "expression":
@@ -601,7 +638,7 @@ def _write_openpyxl(path: Path, workbook: FastWorkbook) -> None:
     """Legacy-compatible XLSX writer; visual formatting is not rebuilt."""
     from openpyxl import Workbook
     from openpyxl.formatting.rule import FormulaRule
-    from openpyxl.styles import Font
+    from openpyxl.styles import Font, PatternFill
     from openpyxl.workbook.defined_name import DefinedName as OpenpyxlDefinedName
 
     old_book = Workbook()
@@ -623,6 +660,10 @@ def _write_openpyxl(path: Path, workbook: FastWorkbook) -> None:
                         sheet.cell(row_index, col_index).value = formula
                     elif value not in (None, ""):
                         sheet.cell(row_index, col_index).value = value
+            if data.yellow_cells:
+                fill = PatternFill("solid", fgColor="FF" + TIMESERIES_CHANGE_FILL)
+                for row_index, col_index in data.yellow_cells:
+                    sheet.cell(row_index, col_index).fill = fill
             for rg in data.merged_cells.ranges:
                 sheet.merge_cells(start_row=rg.min_row, start_column=rg.min_col,
                                   end_row=rg.max_row, end_column=rg.max_col)

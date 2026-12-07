@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+from shutil import copy2
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -16,7 +17,7 @@ from scan2excel.fast_excel import FastWorkbook, FastWorksheet, read_workbook, wr
 from scan2excel.timeseries import (_code_text, _merge_duplicate_rows, _normalize_code_column,
                                    _snapshot, _write_back, load_config, run_accounting,
                                    run_treasury, restore_treasury_carryover,
-                                   restore_accounting_carryover, carryover_to_timeseries)
+                                   restore_accounting_carryover, carryover_to_timeseries, carryover_batch)
 
 
 def _book(rows_by_sheet):
@@ -260,6 +261,8 @@ def _check_treasury_carryover(root: Path) -> None:
         assert [cell.value for cell in ws[1]][3:] == ["2026.11", "2026.12", "2027.01.01", "2027.01.31"]
         assert ws["E2"].value == 100 and ws["F2"].value == 0 and ws["G2"].value == 123
         assert ws["G2"].fill.fgColor.rgb == "00FFFF00" and ws.column_dimensions["G"].width == 22
+        assert ws["E2"].fill.fgColor.rgb == "FFFFFF00"
+        assert ws["F2"].fill.patternType is None
         assert ws.sheet_view.showZeros is False
         if accounting:
             assert ws["E6"].value == 1000 and ws["F6"].value == 1100
@@ -279,6 +282,109 @@ def _check_treasury_carryover(root: Path) -> None:
             assert refreshed["惠州市"]["E14"].value == 3.25
             assert refreshed["惠州市"]["F14"].value == 40
             refreshed.close()
+
+    city = root / "2026.12 惠州市.xlsx"
+    copy2(path, city)
+    county = root / "2026.12 市本部.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["指标代码", "名称", "行序号", "余额"])
+    for code in (11345, 11346, 11601, 11602, 11348, 11349, 11604, 11605):
+        sheet.append([code, str(code), code, 0])
+    sheet.append([11001, "资产合计", 1, 7])
+    book.save(county)
+    book.close()
+    book = load_workbook(config)
+    rules = book.create_sheet("地区规则")
+    rules.append(["地区", "关键词", "角色", "不应有数"])
+    rules.append(["惠州市", "惠州市", "base", "否"])
+    rules.append(["市本部", "市本部", "member", "否"])
+    white = book.create_sheet("白名单")
+    white.append(["分类", "国库", "", "分类", "会计", "国库结转还原白名单", "会计结转还原白名单"])
+    white.append(["", 99999, "", "", 99999, "11001.0", 11001])
+    book.save(config)
+    book.close()
+    cfg = load_config(config)
+    assert cfg["whitelist"] == {"国库": {"99999"}, "会计": {"99999"}}
+    assert cfg["carryover_whitelist"] == {"国库": {"11001"}, "会计": {"11001"}}
+
+    for accounting in (False, True):
+        target = root / f"batch-{accounting}.xlsx"
+        book = Workbook()
+        county_sheet = book.active
+        county_sheet.title = "市本部"
+        county_sheet.append(["指标代码", "名称", "行序号", "2026.11"])
+        for code in (11345, 11346, 11601, 11602, 11348, 11349, 11604, 11605, 11001):
+            county_sheet.append([code, str(code), code, 0])
+        city_sheet = book.create_sheet("惠州市")
+        city_sheet.append(["指标代码", "名称", "行序号", "2026.11"])
+        city_book = load_workbook(city, read_only=True)
+        for code, name, seq, _, prior in city_book.active.iter_rows(min_row=2, max_col=5, values_only=True):
+            city_sheet.append([code, name, seq, prior])
+        city_book.close()
+        book.save(target)
+        book.close()
+
+        args = ([city, county], target, 2026, "惠州市", config,
+                profit if accounting else None, ["惠州市"])
+        original = target.read_bytes()
+        preview = carryover_batch(*args)
+        assert target.read_bytes() == original
+        assert [source["validation_only"] for source in preview["sources"]] == [False, True]
+        assert all(total["checked"] and total["whitelist_hits"] == 1
+                   for total in preview["regional_totals"]), preview["regional_totals"]
+        assert carryover_batch(*args, confirmation=preview["confirmation"])["written"]
+        final = load_workbook(target, read_only=True)
+        assert ["2026.11", "2026.12", "2027.01.01"] == list(next(final["惠州市"].values))[3:6]
+        assert ["2026.11"] == list(next(final["市本部"].values))[3:]
+        final.close()
+
+
+def _check_monthly_backfill_highlighting(root: Path) -> None:
+    def save(path, rows):
+        book = Workbook()
+        for row in rows:
+            book.active.append(row)
+        book.save(path)
+        book.close()
+
+    for preserve in (False, True):
+        directory = root / f"highlight-{preserve}"
+        directory.mkdir()
+        target = directory / "时序.xlsx"
+        config = directory / "missing-config.xlsx"
+        fee = directory / "费用表.xlsx"
+        source = directory / "2026.02 惠州市.xlsx"
+        save(fee, [
+            ["费用"], ["2026年2月"],
+            [512, None, None, None, None, None, 12],
+            [513, None, None, None, None, None, 0],
+        ])
+        rows = [["指标代码", "名称", "行序号", "余额"],
+                [11367, "人员经费支出", 1, 0],
+                [11368, "公用经费支出", 2, 0],
+                [11364, "财务支出", 3, 20],
+                [11001, "资产合计", 4, 100],
+                [11002, "贵金属", 5, 5]]
+        save(source, rows)
+        stats = run_accounting(target, [source], config, fee, True, preserve_format=preserve)
+        assert stats["highlighted"] == 4
+
+        older = directory / "2026.01 惠州市.xlsx"
+        save(older, rows)
+        run_accounting(target, [older], config, None, False, preserve_format=preserve)
+        output = load_workbook(target)
+        try:
+            sheet = output["惠州市"]
+            assert (sheet["D1"].value, sheet["E1"].value) == ("2026.01.31", "2026.02")
+            assert [sheet[f"E{row}"].value for row in range(2, 7)] == [12, 0, 32, 112, 5]
+            for col in ("A", "B"):
+                marked = {row for row in range(2, 7) if sheet[f"{col}{row}"].fill.fgColor.rgb == "FFFFFF00"}
+                assert marked == {2, 3, 4, 5}, (preserve, col, marked)
+            assert all(sheet[f"{col}{row}"].fill.patternType is None
+                       for col in ("D", "E") for row in range(2, 7))
+        finally:
+            output.close()
 
 
 def main() -> int:
@@ -384,6 +490,7 @@ def main() -> int:
 
         _check_write_mode_switch(root)
         _check_treasury_carryover(root)
+        _check_monthly_backfill_highlighting(root)
 
     print("test_timeseries_dedup OK")
     return 0
